@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    --font-urdu: 'Noto Nastaliq Urdu', 'Plus Jakarta Sans', serif;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: #f4f7fb;
+    color: #072f5e;
+  }
+
+  html[dir="rtl"] body {
+    font-family: var(--font-urdu);
+    line-height: 2.05;
+  }
+
+  html[dir="rtl"] .font-mono,
+  html[dir="rtl"] input[type="number"],
+  html[dir="rtl"] input[type="time"],
+  html[dir="rtl"] input[type="date"],
+  html[dir="rtl"] input[type="month"],
+  html[dir="rtl"] .tabular-nums {
+    font-family: var(--font-mono);
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+  .print-only-full {
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+}

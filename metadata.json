@@ -1,0 +1,6 @@
+{
+  "name": "Techno StaffPay — Biometric Attendance, Shift & Payroll ERP",
+  "description": "Enterprise bilingual (Urdu & English) Biometric Attendance, Shift & Statutory Payroll ERP by Techno Evident Pvt. Ltd. for TaleemPro, EdSof & PhilSof.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
