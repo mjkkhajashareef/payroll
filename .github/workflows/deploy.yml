@@ -1,0 +1,45 @@
+name: Deploy to Hostinger
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install and Build Frontend
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+
+      - name: Prepare Deploy Folder
+        run: |
+          mkdir -p deploy_ready
+          cp -r dist/* deploy_ready/
+          cp -r hostinger-aws-php-package/api deploy_ready/
+          cp -r hostinger-aws-php-package/config deploy_ready/
+          cp hostinger-aws-php-package/.htaccess deploy_ready/
+
+      - name: Sync files via FTP
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          local-dir: ./deploy_ready/
+          exclude: |
+            **/.git*
+            **/.git*/**
+            **/node_modules/**
+            .env
+            data/**
