@@ -40,6 +40,7 @@ export async function apiRequest<T>(
   }
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
+    headers.set('X-Session-Token', token);
   }
 
   try {

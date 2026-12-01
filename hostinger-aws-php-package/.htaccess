@@ -1,4 +1,4 @@
-# Techno StaffPay ERP — Apache Security Hardening & Clean Dual-Portal Routing
+# Techno StaffPay ERP — Apache Security Hardening & Clean Dual-Portal + REST API Routing
 Options -Indexes
 ServerSignature Off
 
@@ -16,9 +16,22 @@ ServerSignature Off
 
 <IfModule mod_rewrite.c>
   RewriteEngine On
+
+  # Pass Authorization Bearer header to PHP under Apache/LiteSpeed
+  RewriteCond %{HTTP:Authorization} .
+  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+  # Force HTTPS on non-localhost domains
   RewriteCond %{HTTPS} !=on
   RewriteCond %{HTTP_HOST} !^localhost [NC]
   RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+
+  # Allow direct .php endpoints such as /api/biometric_push.php
+  RewriteCond %{REQUEST_FILENAME} -f
+  RewriteRule ^api/ - [L]
+
+  # Route clean REST /api/* calls to unified PHP API router
+  RewriteRule ^api/(.*)$ api/index.php?route=$1 [QSA,L]
 
   # Strict Dual Portal Endpoints
   RewriteRule ^user/?$ index.html [L]

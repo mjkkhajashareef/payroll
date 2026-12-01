@@ -93,4 +93,24 @@ if ($existing) {
 $pdo->prepare('UPDATE biometric_devices SET last_sync_at = NOW(), status = "Online", total_punches_synced = total_punches_synced + 1 WHERE id = ?')->execute([$device['id']]);
 write_audit_log($device['serial_number'], 'biometric_device', 'BIOMETRIC_CLOUD_PUSH', 'Biometric', "Live punch for {$emp['employee_id']} at {$attDate} {$punchHHMM}", 'Info');
 
-json_response(['ok' => true, 'employeeId' => $emp['employee_id'], 'date' => $attDate, 'signIn' => $signIn, 'signOut' => $signOut, 'lateMinutes' => $lateMinutes, 'overtimeMinutes' => $overtimeMinutes]);
+$attRecord = [
+    'id' => $existing['id'] ?? '',
+    'employeeId' => $emp['employee_id'],
+    'employeeName' => $emp['name'],
+    'biometricId' => $emp['biometric_id'] ?? $bioId,
+    'branch' => $emp['branch'] ?? 'Main Campus',
+    'date' => $attDate,
+    'shiftId' => $emp['shift_id'] ?? '',
+    'signIn' => $signIn,
+    'signOut' => $signOut,
+    'breakMinutes' => (int)($shift['break_minutes'] ?? 0),
+    'workingMinutes' => $workingMinutes,
+    'lateMinutes' => $lateMinutes,
+    'overtimeMinutes' => $overtimeMinutes,
+    'status' => $status,
+    'source' => 'Biometric Cloud',
+    'deviceSerial' => $device['serial_number'],
+];
+
+json_response(['ok' => true, 'attendance' => $attRecord]);
+
