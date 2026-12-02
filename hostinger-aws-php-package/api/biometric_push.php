@@ -1,7 +1,7 @@
 <?php
 /**
  * Techno StaffPay ERP — Universal Biometric Cloud Push Webhook
- * Supports eSSL, ZKTeco ADMS, Matrix, Realtime, BioMax, Hikvision
+ * Supports eSSL, ZKTeco ADMS, Matrix, Realtime, BioMax, Hikvision (Multi-Tenant Scoped)
  */
 declare(strict_types=1);
 require_once __DIR__ . '/../config/db.php';
@@ -10,91 +10,138 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     json_response(['error' => 'POST required'], 405);
 }
 
-$input = get_json_input();
-$serial = trim((string)($input['serialNumber'] ?? ($_POST['serialNumber'] ?? '')));
-$token  = $_SERVER['HTTP_X_DEVICE_TOKEN'] ?? ($input['pushToken'] ?? ($_POST['pushToken'] ?? ''));
+$input  = get_json_input();
+$serial = strtoupper(trim((string)($input['serialNumber'] ?? ($_POST['serialNumber'] ?? ''))));
+$token  = trim((string)($_SERVER['HTTP_X_DEVICE_TOKEN'] ?? ($input['pushToken'] ?? ($_POST['pushToken'] ?? ''))));
 $bioId  = trim((string)($input['biometricId'] ?? ($_POST['biometricId'] ?? '')));
-$ts     = trim((string)($input['timestamp'] ?? ($_POST['timestamp'] ?? gmdate('Y-m-d H:i:s'))));
+$rawTs  = trim((string)($input['timestamp'] ?? ($_POST['timestamp'] ?? '')));
 
 if ($bioId === '' || ($serial === '' && $token === '')) {
     json_response(['error' => 'serialNumber/pushToken and biometricId are required.'], 400);
 }
 
+$istTz = new DateTimeZone('Asia/Kolkata');
+if ($rawTs === '') {
+    $dt = new DateTimeImmutable('now', $istTz);
+} else {
+    try {
+        $dt = (new DateTimeImmutable($rawTs, $istTz))->setTimezone($istTz);
+    } catch (Throwable $e) {
+        $parsedUnix = strtotime($rawTs);
+        $dt = $parsedUnix !== false
+            ? (new DateTimeImmutable('@' . $parsedUnix))->setTimezone($istTz)
+            : new DateTimeImmutable('now', $istTz);
+    }
+}
+$attDate   = $dt->format('Y-m-d');
+$punchHHMM = $dt->format('H:i');
+
 $pdo = get_pdo();
 if (!$pdo) {
-    $store = load_json_store();
-    write_audit_log($serial ?: 'BIOMETRIC', 'biometric_device', 'BIOMETRIC_CLOUD_PUSH', 'Biometric', "JSON Fallback recorded punch for BioID {$bioId} at {$ts}", 'Info');
-    json_response(['ok' => true, 'mode' => 'json_fallback', 'biometricId' => $bioId, 'timestamp' => $ts]);
-}
-
-// Check SaaS Plan Tier (Advance = rank 3+)
-$tenant = $pdo->query('SELECT saas_plan FROM tenants LIMIT 1')->fetch();
-if (!$tenant || plan_rank($tenant['saas_plan']) < 3) {
-    json_response(['error' => 'Biometric Cloud Push requires Advance or Premium Plan.'], 403);
+    write_audit_log($serial ?: 'BIOMETRIC', 'biometric_device', 'BIOMETRIC_CLOUD_PUSH', 'Biometric', "JSON Fallback recorded punch for BioID {$bioId} at {$attDate} {$punchHHMM}", 'Info');
+    json_response(['ok' => true, 'mode' => 'json_fallback', 'biometricId' => $bioId, 'date' => $attDate, 'time' => $punchHHMM]);
 }
 
 $devStmt = $pdo->prepare('SELECT * FROM biometric_devices WHERE serial_number = ? OR push_token = ? LIMIT 1');
 $devStmt->execute([$serial, $token]);
 $device = $devStmt->fetch();
 
-if (!$device || ($token !== '' && !hash_equals($device['push_token'], $token))) {
+if (!$device || ($token !== '' && !hash_equals((string)$device['push_token'], $token))) {
     json_response(['error' => 'Unauthorized Biometric Device Token'], 401);
 }
 
-$empStmt = $pdo->prepare('SELECT * FROM employees WHERE biometric_id = ? AND status = "Active" LIMIT 1');
-$empStmt->execute([$bioId]);
+$tenantId = (string)$device['tenant_id'];
+$tStmt = $pdo->prepare('SELECT * FROM tenants WHERE id = ? LIMIT 1');
+$tStmt->execute([$tenantId]);
+$tenant = $tStmt->fetch();
+if (!$tenant) {
+    json_response(['error' => 'Organization not found for device.'], 404);
+}
+
+$licStatus = (string)($tenant['license_status'] ?? 'Active');
+if (in_array($licStatus, ['On Hold', 'Suspended'], true)) {
+    json_response(['error' => "Organization subscription is {$licStatus}.", 'code' => 'SUBSCRIPTION_HOLD'], 403);
+}
+if (plan_rank((string)($tenant['saas_plan'] ?? 'Basic')) < 3) {
+    json_response(['error' => 'Biometric Cloud Push requires Advance or Premium Plan.'], 403);
+}
+
+$empStmt = $pdo->prepare('SELECT * FROM employees WHERE tenant_id = ? AND biometric_id = ? AND status = "Active" LIMIT 1');
+$empStmt->execute([$tenantId, $bioId]);
 $emp = $empStmt->fetch();
 if (!$emp) {
     json_response(['error' => "No active employee mapped to Biometric ID {$bioId}"], 404);
 }
 
-$dt = new DateTimeImmutable($ts);
-$attDate = $dt->format('Y-m-d');
-$punchHHMM = $dt->format('H:i');
-
-$attStmt = $pdo->prepare('SELECT * FROM attendance_logs WHERE employee_id = ? AND attendance_date = ? LIMIT 1');
-$attStmt->execute([$emp['employee_id'], $attDate]);
+$attStmt = $pdo->prepare('SELECT * FROM attendance_logs WHERE tenant_id = ? AND employee_id = ? AND attendance_date = ? LIMIT 1');
+$attStmt->execute([$tenantId, $emp['employee_id'], $attDate]);
 $existing = $attStmt->fetch();
 
-$shiftStmt = $pdo->prepare('SELECT * FROM shifts WHERE id = ? LIMIT 1');
-$shiftStmt->execute([$emp['shift_id']]);
-$shift = $shiftStmt->fetch();
-$shiftStart = $shift['start_time'] ?? '09:00';
-$shiftEnd   = $shift['end_time'] ?? '17:00';
-$graceMins  = (int)($shift['grace_minutes'] ?? 10);
+$shiftStmt = $pdo->prepare('SELECT * FROM shifts WHERE id = ? AND tenant_id = ? LIMIT 1');
+$shiftStmt->execute([$emp['shift_id'], $tenantId]);
+$shift = $shiftStmt->fetch() ?: null;
+
+$shiftStart  = (string)($shift['start_time'] ?? '09:00');
+$shiftEnd    = (string)($shift['end_time'] ?? '17:00');
+$shiftGrace  = (int)($shift['grace_minutes'] ?? 10);
+$tenantGrace = (int)($tenant['late_grace_minutes'] ?? 10);
+$graceMins   = max($shiftGrace, $tenantGrace);
+$halfHours   = (float)($shift['half_day_hours'] ?? 4.0);
+$breakMins   = $existing ? (int)$existing['break_minutes'] : (int)($shift['break_minutes'] ?? 0);
 
 $toMinutes = static function (string $hhmm): int {
-    [$h, $m] = array_map('intval', explode(':', $hhmm));
-    return $h * 60 + $m;
+    $parts = explode(':', $hhmm);
+    if (count($parts) < 2) return 0;
+    return ((int)$parts[0]) * 60 + ((int)$parts[1]);
 };
 
-$signIn  = $existing['sign_in'] ?? $punchHHMM;
-$signOut = $existing ? $punchHHMM : null;
-if ($existing && $toMinutes($punchHHMM) < $toMinutes($signIn)) {
-    $signOut = $signIn;
-    $signIn  = $punchHHMM;
+$punches = [];
+if ($existing) {
+    $decoded = !empty($existing['raw_punches_json']) ? json_decode((string)$existing['raw_punches_json'], true) : [];
+    if (is_array($decoded)) $punches = $decoded;
+    if (!empty($existing['sign_in']) && !in_array($existing['sign_in'], $punches, true)) {
+        $punches[] = $existing['sign_in'];
+    }
 }
+$punches[] = $punchHHMM;
+$punches = array_values(array_unique($punches));
+sort($punches);
 
-$lateMinutes = max(0, $toMinutes($signIn) - ($toMinutes($shiftStart) + $graceMins));
-if ($lateMinutes > 0) $lateMinutes = $toMinutes($signIn) - $toMinutes($shiftStart);
+$signIn  = $punches[0];
+$signOut = count($punches) > 1 ? $punches[count($punches) - 1] : null;
 
-$workingMinutes = $signOut ? max(0, $toMinutes($signOut) - $toMinutes($signIn) - (int)($shift['break_minutes'] ?? 0)) : 0;
-$overtimeMinutes = ($signOut && $toMinutes($signOut) > $toMinutes($shiftEnd)) ? ($toMinutes($signOut) - $toMinutes($shiftEnd)) : 0;
+$inMins  = $toMinutes($signIn);
+$lateMinutes = ($inMins > ($toMinutes($shiftStart) + $graceMins)) ? ($inMins - $toMinutes($shiftStart)) : 0;
+
+$workingMinutes  = 0;
+$overtimeMinutes = 0;
+if ($signOut) {
+    $outMins = $toMinutes($signOut);
+    $workingMinutes = max(0, $outMins - $inMins - $breakMins);
+    if ($outMins > $toMinutes($shiftEnd)) {
+        $overtimeMinutes = $outMins - $toMinutes($shiftEnd);
+    }
+}
 $status = $lateMinutes > 0 ? 'Late' : 'Present';
+if ($signOut && $workingMinutes < (int)round($halfHours * 60)) {
+    $status = 'Half Day';
+}
 
 if ($existing) {
-    $upd = $pdo->prepare('UPDATE attendance_logs SET sign_in = ?, sign_out = ?, working_minutes = ?, late_minutes = ?, overtime_minutes = ?, status = ?, source = "Biometric Cloud", device_serial = ? WHERE id = ?');
-    $upd->execute([$signIn, $signOut, $workingMinutes, $lateMinutes, $overtimeMinutes, $status, $device['serial_number'], $existing['id']]);
+    $attId = (string)$existing['id'];
+    $upd = $pdo->prepare('UPDATE attendance_logs SET sign_in = ?, sign_out = ?, working_minutes = ?, late_minutes = ?, overtime_minutes = ?, status = ?, source = "Biometric Cloud", device_serial = ?, raw_punches_json = ? WHERE id = ?');
+    $upd->execute([$signIn, $signOut, $workingMinutes, $lateMinutes, $overtimeMinutes, $status, $device['serial_number'], json_encode($punches), $attId]);
 } else {
-    $ins = $pdo->prepare('INSERT INTO attendance_logs (id, tenant_id, employee_id, attendance_date, shift_id, sign_in, sign_out, working_minutes, late_minutes, overtime_minutes, status, source, device_serial) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "Biometric Cloud", ?)');
-    $ins->execute([bin2hex(random_bytes(8)), $device['tenant_id'], $emp['employee_id'], $attDate, $emp['shift_id'], $signIn, $signOut, $workingMinutes, $lateMinutes, $overtimeMinutes, $status, $device['serial_number']]);
+    $attId = 'att-' . bin2hex(random_bytes(3));
+    $ins = $pdo->prepare('INSERT INTO attendance_logs (id, tenant_id, employee_id, attendance_date, shift_id, sign_in, sign_out, break_minutes, working_minutes, late_minutes, overtime_minutes, status, source, device_serial, raw_punches_json) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, 0, ?, "Biometric Cloud", ?, ?)');
+    $ins->execute([$attId, $tenantId, $emp['employee_id'], $attDate, $emp['shift_id'], $signIn, $breakMins, $lateMinutes, $status, $device['serial_number'], json_encode($punches)]);
 }
 
-$pdo->prepare('UPDATE biometric_devices SET last_sync_at = NOW(), status = "Online", total_punches_synced = total_punches_synced + 1 WHERE id = ?')->execute([$device['id']]);
-write_audit_log($device['serial_number'], 'biometric_device', 'BIOMETRIC_CLOUD_PUSH', 'Biometric', "Live punch for {$emp['employee_id']} at {$attDate} {$punchHHMM}", 'Info');
+$pdo->prepare('UPDATE biometric_devices SET last_sync_at = UTC_TIMESTAMP(), status = "Online", total_punches_synced = total_punches_synced + 1 WHERE id = ?')->execute([$device['id']]);
+write_audit_log((string)$device['serial_number'], 'biometric_device', 'BIOMETRIC_CLOUD_PUSH', 'Biometric', "Live punch for {$emp['employee_id']} at {$attDate} {$punchHHMM}", 'Info');
 
 $attRecord = [
-    'id' => $existing['id'] ?? '',
+    'id' => $attId,
     'employeeId' => $emp['employee_id'],
     'employeeName' => $emp['name'],
     'biometricId' => $emp['biometric_id'] ?? $bioId,
@@ -103,7 +150,7 @@ $attRecord = [
     'shiftId' => $emp['shift_id'] ?? '',
     'signIn' => $signIn,
     'signOut' => $signOut,
-    'breakMinutes' => (int)($shift['break_minutes'] ?? 0),
+    'breakMinutes' => $breakMins,
     'workingMinutes' => $workingMinutes,
     'lateMinutes' => $lateMinutes,
     'overtimeMinutes' => $overtimeMinutes,
@@ -113,4 +160,3 @@ $attRecord = [
 ];
 
 json_response(['ok' => true, 'attendance' => $attRecord]);
-

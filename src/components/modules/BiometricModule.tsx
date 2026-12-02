@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Cpu,
@@ -21,7 +21,7 @@ import type {
   TenantConfig,
 } from '../../types/erp';
 import { apiRequest } from '../../utils/api';
-import { formatMinutesAsHours } from '../../utils/security';
+import { formatMinutesAsHours, getLocalTodayDate } from '../../utils/security';
 
 interface BiometricModuleProps {
   tenant: TenantConfig;
@@ -64,6 +64,7 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
 
   // Edit device modal
   const [editingDevice, setEditingDevice] = useState<BiometricDevice | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
   const [editDevForm, setEditDevForm] = useState({
     deviceName: '',
     serialNumber: '',
@@ -75,16 +76,18 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
   });
 
   // Method A: Importer
-  const [importDeviceSerial, setImportDeviceSerial] = useState(devices[0]?.serialNumber || '');
+  const [importDeviceSerial, setImportDeviceSerial] = useState(devices[0]?.serialNumber || 'USB-OFFLINE');
   const [rawLogText, setRawLogText] = useState('');
   const [importLoading, setImportLoading] = useState(false);
 
   // Method B: Live Simulator
   const [simDeviceSerial, setSimDeviceSerial] = useState(devices[0]?.serialNumber || '');
-  const [simBioId, setSimBioId] = useState(employees[0]?.biometricId || '101');
+  const [simBioId, setSimBioId] = useState(
+    employees.find((e) => e.biometricId)?.biometricId || employees[0]?.biometricId || ''
+  );
   const [simDateTime, setSimDateTime] = useState(() => {
     const now = new Date();
-    return `${now.toISOString().slice(0, 10)}T${String(now.getHours()).padStart(2, '0')}:${String(
+    return `${getLocalTodayDate()}T${String(now.getHours()).padStart(2, '0')}:${String(
       now.getMinutes()
     ).padStart(2, '0')}`;
   });
@@ -93,6 +96,34 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
 
   // Mapping inline edits
   const [bioEdits, setBioEdits] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    setDevBranch(tenant.branches[0] || 'Main Campus');
+  }, [tenant]);
+
+  useEffect(() => {
+    if (devices.length === 0) {
+      setImportDeviceSerial('USB-OFFLINE');
+      setSimDeviceSerial('');
+      return;
+    }
+    if (importDeviceSerial !== 'USB-OFFLINE' && !devices.some((d) => d.serialNumber === importDeviceSerial)) {
+      setImportDeviceSerial(devices[0].serialNumber);
+    }
+    if (!devices.some((d) => d.serialNumber === simDeviceSerial)) {
+      setSimDeviceSerial(devices[0].serialNumber);
+    }
+  }, [devices, importDeviceSerial, simDeviceSerial]);
+
+  useEffect(() => {
+    if (employees.length === 0) {
+      setSimBioId('');
+      return;
+    }
+    if (!simBioId || !employees.some((e) => e.biometricId === simBioId)) {
+      setSimBioId(employees.find((e) => e.biometricId)?.biometricId || employees[0]?.biometricId || '');
+    }
+  }, [employees, simBioId]);
 
   const handleAddDevice = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -132,6 +163,7 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
   };
 
   const openEditDevice = (dev: BiometricDevice) => {
+    setModalError(null);
     setEditingDevice(dev);
     setEditDevForm({
       deviceName: dev.deviceName,
@@ -148,6 +180,7 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
     e.preventDefault();
     if (!editingDevice) return;
     setNotice(null);
+    setModalError(null);
     try {
       await apiRequest(`/api/biometric/devices/${editingDevice.id}`, {
         method: 'PUT',
@@ -164,16 +197,27 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
       });
       await onRefresh();
     } catch (err) {
-      setNotice({
-        type: 'err',
-        text: err instanceof Error ? err.message : tx(lang, 'Failed to update device.', 'مشین اپ ڈیٹ نہیں ہو سکی۔'),
-      });
+      setModalError(
+        err instanceof Error ? err.message : tx(lang, 'Failed to update device.', 'مشین اپ ڈیٹ نہیں ہو سکی۔')
+      );
     }
   };
 
   const handleDeleteDevice = async (id: string) => {
-    await apiRequest(`/api/biometric/devices/${id}`, { method: 'DELETE' });
-    await onRefresh();
+    setNotice(null);
+    try {
+      await apiRequest(`/api/biometric/devices/${id}`, { method: 'DELETE' });
+      setNotice({
+        type: 'ok',
+        text: tx(lang, 'Biometric terminal removed.', 'بایومیٹرک مشین حذف کر دی گئی۔'),
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : tx(lang, 'Could not remove device.', 'مشین حذف نہیں ہو سکی۔'),
+      });
+    }
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -186,10 +230,11 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
       }
     };
     reader.readAsText(file);
+    e.target.value = '';
   };
 
   const loadSamplePunchLog = () => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getLocalTodayDate();
     setRawLogText(
       [
         `# Sample eSSL / ZKTeco / BioMax Universal Punch Log`,
@@ -252,9 +297,17 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
     setSimLoading(true);
     try {
       const selectedDev = devices.find((d) => d.serialNumber === simDeviceSerial) || devices[0];
+      if (!selectedDev) {
+        setNotice({
+          type: 'err',
+          text: tx(lang, 'Please register at least one biometric device first.', 'پہلے کم از کم ایک بایومیٹرک مشین رجسٹر کریں۔'),
+        });
+        setSimLoading(false);
+        return;
+      }
       const payload = {
-        serialNumber: selectedDev?.serialNumber,
-        pushToken: selectedDev?.pushToken,
+        serialNumber: selectedDev.serialNumber,
+        pushToken: selectedDev.pushToken,
         biometricId: simBioId,
         timestamp: simDateTime.length === 16 ? `${simDateTime}:00` : simDateTime,
       };
@@ -861,6 +914,11 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {modalError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                {modalError}
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
               <div className="sm:col-span-2">
                 <label className="block font-semibold mb-1">{tx(lang, 'Device Name', 'مشین کا نام')}</label>

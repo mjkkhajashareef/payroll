@@ -42,7 +42,7 @@ import type {
   WorkReport,
 } from '../types/erp';
 import type { PlanCapabilities } from '../utils/planMatrix';
-import { formatCurrencyINR } from '../utils/security';
+import { formatCurrencyINR, getLocalTodayDate } from '../utils/security';
 import { BrandMark } from './BrandMark';
 import { MandatoryFooter } from './MandatoryFooter';
 import {
@@ -138,7 +138,7 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
 
   const isVendorMasterMode = user.role === 'vendor' && !inspectingClient;
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = getLocalTodayDate();
   const todayAtt = attendance.filter((a) => a.date === todayStr);
   const presentToday = todayAtt.filter((a) => a.status === 'Present' || a.status === 'Late').length;
   const lateToday = todayAtt.filter((a) => a.lateMinutes > 0).length;

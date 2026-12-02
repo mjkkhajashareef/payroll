@@ -31,7 +31,7 @@ import {
   verifySecret,
 } from './src/server/security';
 import { getPlanCapabilities } from './src/utils/planMatrix';
-import { calculateDistanceMeters } from './src/utils/security';
+import { calculateDistanceMeters, formatIstDateTime, parseCsvLine } from './src/utils/security';
 import type {
   AttendanceRecord,
   AuthUser,
@@ -121,6 +121,17 @@ function requireAuth(req: AuthedRequest, res: express.Response, next: express.Ne
     check.session.user.role === 'vendor'
       ? check.session.activeTenantId || check.session.user.tenantId || 'tenant-1'
       : check.session.user.tenantId || 'tenant-1';
+  if (check.session.user.role !== 'vendor' && req.path !== '/api/auth/logout') {
+    const db = getDb();
+    const activeTenant = getTenantById(db, req.activeTenantId);
+    if (activeTenant.licenseStatus === 'On Hold' || activeTenant.licenseStatus === 'Suspended') {
+      return res.status(403).json({
+        error: `Subscription ${activeTenant.licenseStatus}: "${activeTenant.institutionName}" portal access is temporarily paused. Please contact Techno Evident billing.`,
+        code: 'SUBSCRIPTION_HOLD',
+        licenseStatus: activeTenant.licenseStatus,
+      });
+    }
+  }
   next();
 }
 
@@ -211,6 +222,48 @@ function parseUniversalPunchLines(rawText: string): Array<{ biometricId: string;
     }
   }
   return results;
+}
+
+function syncApprovedLeaveToAttendance(
+  db: ErpDatabase,
+  tenantId: string,
+  emp: Employee,
+  fromDate: string,
+  toDate: string
+): void {
+  const start = new Date(`${fromDate}T00:00:00Z`);
+  const end = new Date(`${(!toDate || toDate < fromDate ? fromDate : toDate)}T00:00:00Z`);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return;
+  let cur = new Date(start.getTime());
+  let steps = 0;
+  while (cur.getTime() <= end.getTime() && steps < 60) {
+    const ds = cur.toISOString().slice(0, 10);
+    const existing = db.attendance.find(
+      (a) => (a.tenantId || 'tenant-1') === tenantId && a.employeeId === emp.employeeId && a.date === ds
+    );
+    if (!existing) {
+      db.attendance.unshift({
+        id: `att-${crypto.randomUUID().slice(0, 6)}`,
+        tenantId,
+        employeeId: emp.employeeId,
+        employeeName: emp.name,
+        biometricId: emp.biometricId,
+        branch: emp.branch,
+        date: ds,
+        shiftId: emp.shiftId,
+        signIn: null,
+        signOut: null,
+        breakMinutes: 0,
+        workingMinutes: 0,
+        lateMinutes: 0,
+        overtimeMinutes: 0,
+        status: 'On Leave',
+        source: 'Manual',
+      });
+    }
+    cur.setUTCDate(cur.getUTCDate() + 1);
+    steps++;
+  }
 }
 
 async function startServer() {
@@ -390,8 +443,17 @@ async function startServer() {
         (!hostTenant || (e.tenantId || 'tenant-1') === hostTenant.id)
     ) || db.employees.find((e) => e.employeeId.toUpperCase() === cleanId && e.status === 'Active');
 
-    const validCred =
-      emp && (emp.phone === cleanCred || (emp.portalPin && emp.portalPin === cleanCred));
+    const credDigits = cleanCred.replace(/\D+/g, '');
+    const empPhoneDigits = (emp?.phone || '').replace(/\D+/g, '');
+    const phoneMatched = Boolean(
+      emp &&
+        (emp.phone === cleanCred ||
+          (credDigits.length >= 7 &&
+            empPhoneDigits.length >= 7 &&
+            (empPhoneDigits === credDigits || empPhoneDigits.slice(-10) === credDigits.slice(-10))))
+    );
+    const effectivePin = emp?.portalPin || (empPhoneDigits ? empPhoneDigits.slice(-4) : '');
+    const validCred = Boolean(emp && (phoneMatched || (effectivePin && effectivePin === cleanCred)));
 
     if (!emp || !validCred) {
       const fail = recordFailedAttempt('login', cleanId);
@@ -880,9 +942,18 @@ async function startServer() {
     };
 
     const prevPlan = tenant.saasPlan;
+    if (subdomain && subdomain.trim()) {
+      const nextSub = normalizeSubdomainHost(subdomain);
+      if (db.tenants.some((t) => t.id !== tenant.id && t.subdomain.toLowerCase() === nextSub)) {
+        return res.status(409).json({ error: 'Subdomain already belongs to another organization.' });
+      }
+      tenant.subdomain = nextSub;
+    }
+    if (licenseExpiry && !/^\d{4}-\d{2}-\d{2}$/.test(String(licenseExpiry))) {
+      return res.status(400).json({ error: 'License expiry must use YYYY-MM-DD format.' });
+    }
     if (brand) tenant.brand = brand;
     if (saasPlan) tenant.saasPlan = saasPlan as SaaSPlan;
-    if (subdomain && subdomain.trim()) tenant.subdomain = subdomain.trim().toLowerCase();
     if (licenseExpiry) tenant.licenseExpiry = licenseExpiry;
     if (licenseStatus) tenant.licenseStatus = licenseStatus;
     if (institutionName && institutionName.trim()) tenant.institutionName = institutionName.trim();
@@ -899,12 +970,34 @@ async function startServer() {
     );
     const nextTenantPass = (nazimNewPassword || nazimPassword || '').trim();
     if (nazim) {
-      if (nazimUsername && nazimUsername.trim()) nazim.username = nazimUsername.trim();
+      if (nazimUsername && nazimUsername.trim()) {
+        const nextU = nazimUsername.trim();
+        if (db.users.some((u) => u.id !== nazim.id && u.username.toLowerCase() === nextU.toLowerCase())) {
+          return res.status(409).json({ error: 'Nazim username already exists.' });
+        }
+        nazim.username = nextU;
+      }
       if (nazimDisplayName && nazimDisplayName.trim()) nazim.displayName = nazimDisplayName.trim();
       if (nextTenantPass.length >= 6) {
         nazim.passwordHash = hashSecret(nextTenantPass).hash;
         nazim.issuedPassword = nextTenantPass;
       }
+    } else if (nazimUsername && nazimUsername.trim() && nextTenantPass.length >= 6) {
+      const nextU = nazimUsername.trim();
+      if (db.users.some((u) => u.username.toLowerCase() === nextU.toLowerCase())) {
+        return res.status(409).json({ error: 'Nazim username already exists.' });
+      }
+      db.users.push({
+        id: `usr-${crypto.randomUUID().slice(0, 6)}`,
+        tenantId,
+        username: nextU,
+        displayName: (nazimDisplayName || `${tenant.institutionName} (Nazim)`).trim(),
+        role: 'super_admin',
+        passwordHash: hashSecret(nextTenantPass).hash,
+        issuedPassword: nextTenantPass,
+        branch: tenant.branches[0] || 'Main Campus',
+        active: true,
+      });
     }
 
     appendAuditLog(
@@ -1106,8 +1199,11 @@ async function startServer() {
       uan: (body.uan || '').trim(),
       academicYear: body.academicYear || '2026-2027',
       status: body.status || 'Active',
-      joinedDate: body.joinedDate || new Date().toISOString().slice(0, 10),
-      portalPin: body.portalPin || body.phone?.slice(-4) || '1234',
+      joinedDate: body.joinedDate || formatIstDateTime().date,
+      portalPin:
+        (body.portalPin && body.portalPin.trim()) ||
+        (body.phone || '').replace(/\D+/g, '').slice(-4) ||
+        '1234',
     };
     db.employees.push(emp);
     appendAuditLog(
@@ -1211,17 +1307,19 @@ async function startServer() {
     const { csvText } = req.body as { csvText?: string };
     if (!csvText) return res.status(400).json({ error: 'CSV content is empty.' });
 
-    const lines = csvText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const cleanedCsv = csvText.replace(/^\uFEFF/, '');
+    const lines = cleanedCsv.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     if (lines.length < 2) {
       return res.status(400).json({ error: 'CSV must include header row and at least one data row.' });
     }
 
     const tShifts = db.shifts.filter((s) => (s.tenantId || 'tenant-1') === tenantId);
+    const istToday = formatIstDateTime().date;
     let imported = 0;
     let updated = 0;
     for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split(',').map((c) => unsanitizeCsvValue(c.replace(/^"|"$/g, '')));
-      if (cols.length < 7 || !cols[0] || !cols[1]) continue;
+      const cols = parseCsvLine(lines[i]);
+      if (cols.length < 2 || !cols[0] || !cols[1]) continue;
 
       const [
         empId,
@@ -1251,8 +1349,9 @@ async function startServer() {
         ) || tShifts[0];
 
       const cleanEmpId = empId.trim().toUpperCase();
+      const phoneDigits = (phone || '').replace(/\D+/g, '');
       const existingIdx = db.employees.findIndex(
-        (e) => (e.tenantId || 'tenant-1') === tenantId && e.employeeId === cleanEmpId
+        (e) => (e.tenantId || 'tenant-1') === tenantId && e.employeeId.toUpperCase() === cleanEmpId
       );
       const record: Employee & { tenantId?: string } = {
         id: existingIdx >= 0 ? db.employees[existingIdx].id : `emp-${crypto.randomUUID().slice(0, 6)}`,
@@ -1265,7 +1364,7 @@ async function startServer() {
         email: (email || '').trim(),
         department: (department || 'General').trim(),
         designation: (designation || 'Faculty').trim(),
-        branch: tenant.branches[0] || 'Main Campus',
+        branch: existingIdx >= 0 ? db.employees[existingIdx].branch : (tenant.branches[0] || 'Main Campus'),
         shiftId: matchedShift?.id || 'shift-morning',
         monthlySalary: Number(monthlySalaryStr) || 25000,
         biometricId: (biometricId || '').trim(),
@@ -1275,9 +1374,12 @@ async function startServer() {
         pan: (pan || '').trim().toUpperCase(),
         uan: (uan || '').trim(),
         academicYear: (academicYear || '2026-2027').trim(),
-        status: 'Active',
-        joinedDate: existingIdx >= 0 ? db.employees[existingIdx].joinedDate : new Date().toISOString().slice(0, 10),
-        portalPin: existingIdx >= 0 ? db.employees[existingIdx].portalPin : (phone || '1234').slice(-4),
+        status: existingIdx >= 0 ? db.employees[existingIdx].status : 'Active',
+        joinedDate: existingIdx >= 0 ? db.employees[existingIdx].joinedDate : istToday,
+        portalPin:
+          existingIdx >= 0
+            ? db.employees[existingIdx].portalPin
+            : (phoneDigits ? phoneDigits.slice(-4) : '1234'),
       };
 
       if (existingIdx >= 0) {
@@ -1324,7 +1426,7 @@ async function startServer() {
       code: (s.code || s.name.slice(0, 3).toUpperCase() + '-01').trim(),
       startTime: s.startTime,
       endTime: s.endTime,
-      graceMinutes: Number(s.graceMinutes ?? 10),
+      graceMinutes: Number(s.graceMinutes ?? tenant.payrollRules.lateGraceMinutes ?? 10),
       breakMinutes: Number(s.breakMinutes ?? 30),
       halfDayHours: Number(s.halfDayHours ?? 4),
       fullDayHours: Number(s.fullDayHours ?? 8),
@@ -1398,6 +1500,7 @@ async function startServer() {
   app.post('/api/attendance/manual', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
     const { employeeId, date, signIn, signOut, status } = req.body as {
       employeeId: string;
       date: string;
@@ -1410,7 +1513,13 @@ async function startServer() {
     );
     if (!emp) return res.status(404).json({ error: 'Employee not found.' });
     const shift = db.shifts.find((s) => s.id === emp.shiftId);
-    const metrics = computeAttendanceMetrics(signIn, signOut, shift, shift?.breakMinutes || 0);
+    const metrics = computeAttendanceMetrics(
+      signIn,
+      signOut,
+      shift,
+      shift?.breakMinutes || 0,
+      tenant.payrollRules.lateGraceMinutes
+    );
 
     const existingIdx = db.attendance.findIndex(
       (a) => (a.tenantId || 'tenant-1') === tenantId && a.employeeId === employeeId && a.date === date
@@ -1475,7 +1584,13 @@ async function startServer() {
     }
 
     const shift = db.shifts.find((s) => s.id === att.shiftId);
-    const metrics = computeAttendanceMetrics(newSignIn, newSignOut, shift, att.breakMinutes);
+    const metrics = computeAttendanceMetrics(
+      newSignIn,
+      newSignOut,
+      shift,
+      att.breakMinutes,
+      tenant.payrollRules.lateGraceMinutes
+    );
 
     const correction = {
       id: `cor-${crypto.randomUUID().slice(0, 6)}`,
@@ -1556,8 +1671,7 @@ async function startServer() {
     }
 
     const now = new Date();
-    const todayStr = now.toISOString().slice(0, 10);
-    const nowHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const { date: todayStr, time: nowHHMM } = formatIstDateTime(now);
     const shift = db.shifts.find((s) => s.id === emp.shiftId);
 
     let att = db.attendance.find(
@@ -1568,9 +1682,15 @@ async function startServer() {
       if (att && att.signIn) {
         return res.status(400).json({ error: 'You have already checked in today.' });
       }
-      const metrics = computeAttendanceMetrics(nowHHMM, null, shift, 0);
+      const metrics = computeAttendanceMetrics(
+        nowHHMM,
+        null,
+        shift,
+        0,
+        tenant.payrollRules.lateGraceMinutes
+      );
       att = {
-        id: `att-${crypto.randomUUID().slice(0, 6)}`,
+        id: att ? att.id : `att-${crypto.randomUUID().slice(0, 6)}`,
         tenantId,
         employeeId: emp.employeeId,
         employeeName: emp.name,
@@ -1594,9 +1714,15 @@ async function startServer() {
         },
         rawPunches: [nowHHMM],
       };
-      db.attendance.unshift(att);
+      if (!db.attendance.some((a) => a.id === att!.id)) {
+        db.attendance.unshift(att);
+      } else {
+        const idx = db.attendance.findIndex((a) => a.id === att!.id);
+        db.attendance[idx] = att;
+      }
     } else if (action === 'break_start') {
       if (!att || !att.signIn) return res.status(400).json({ error: 'Check in first before starting break.' });
+      if (att.breakActiveSince) return res.status(400).json({ error: 'Break is already active.' });
       att.breakActiveSince = now.toISOString();
     } else if (action === 'break_end') {
       if (!att || !att.breakActiveSince) return res.status(400).json({ error: 'No active break found.' });
@@ -1617,7 +1743,13 @@ async function startServer() {
         att.breakActiveSince = null;
       }
       att.signOut = nowHHMM;
-      const metrics = computeAttendanceMetrics(att.signIn, att.signOut, shift, att.breakMinutes);
+      const metrics = computeAttendanceMetrics(
+        att.signIn,
+        att.signOut,
+        shift,
+        att.breakMinutes,
+        tenant.payrollRules.lateGraceMinutes
+      );
       att.workingMinutes = metrics.workingMinutes;
       att.lateMinutes = metrics.lateMinutes;
       att.overtimeMinutes = metrics.overtimeMinutes;
@@ -1663,8 +1795,14 @@ async function startServer() {
     );
     if (!emp) return res.status(404).json({ error: 'Employee not found.' });
 
-    const d1 = new Date(fromDate);
-    const d2 = new Date(toDate);
+    if (!fromDate || !toDate) {
+      return res.status(400).json({ error: 'From date and To date are required.' });
+    }
+    if (toDate < fromDate) {
+      return res.status(400).json({ error: 'To date cannot be earlier than From date.' });
+    }
+    const d1 = new Date(`${fromDate}T00:00:00Z`);
+    const d2 = new Date(`${toDate}T00:00:00Z`);
     const days = Math.max(1, Math.round((d2.getTime() - d1.getTime()) / 86400000) + 1);
 
     const status =
@@ -1687,6 +1825,9 @@ async function startServer() {
       reviewedAt: status === 'Approved' ? new Date().toISOString() : undefined,
     };
     db.leaves.unshift(reqObj);
+    if (status === 'Approved') {
+      syncApprovedLeaveToAttendance(db, tenantId, emp, fromDate, toDate);
+    }
     appendAuditLog(
       db,
       req.authUser!.username,
@@ -1713,6 +1854,15 @@ async function startServer() {
     lv.status = status;
     lv.reviewedBy = req.authUser!.username;
     lv.reviewedAt = new Date().toISOString();
+
+    if (status === 'Approved') {
+      const emp = db.employees.find(
+        (e) => (e.tenantId || 'tenant-1') === tenantId && e.employeeId === lv.employeeId
+      );
+      if (emp) {
+        syncApprovedLeaveToAttendance(db, tenantId, emp, lv.fromDate, lv.toDate);
+      }
+    }
 
     appendAuditLog(
       db,
@@ -1774,7 +1924,7 @@ async function startServer() {
       employeeId: emp.employeeId,
       employeeName: emp.name,
       department: emp.department,
-      date: date || new Date().toISOString().slice(0, 10),
+      date: date || formatIstDateTime().date,
       summary: (summary || '').trim(),
       tasksCompleted: (tasksCompleted || '').trim(),
       hoursSpent: Number(hoursSpent || 7),
@@ -1945,7 +2095,13 @@ async function startServer() {
       const signIn = sorted[0];
       const signOut = sorted.length > 1 ? sorted[sorted.length - 1] : null;
       const shift = db.shifts.find((s) => s.id === emp.shiftId);
-      const metrics = computeAttendanceMetrics(signIn, signOut, shift, shift?.breakMinutes || 0);
+      const metrics = computeAttendanceMetrics(
+        signIn,
+        signOut,
+        shift,
+        shift?.breakMinutes || 0,
+        tenant.payrollRules.lateGraceMinutes
+      );
 
       const existingIdx = db.attendance.findIndex(
         (a) => (a.tenantId || 'tenant-1') === tenantId && a.employeeId === emp.employeeId && a.date === date
@@ -2029,6 +2185,12 @@ async function startServer() {
 
     const tenantId = device.tenantId || 'tenant-1';
     const tenant = getTenantById(db, tenantId);
+    if (tenant.licenseStatus === 'On Hold' || tenant.licenseStatus === 'Suspended') {
+      return res.status(403).json({
+        error: `Subscription ${tenant.licenseStatus}: Biometric sync paused for "${tenant.institutionName}".`,
+        code: 'SUBSCRIPTION_HOLD',
+      });
+    }
     const caps = getPlanCapabilities(tenant.saasPlan);
     if (!caps.biometricIntegration) {
       return res.status(403).json({ error: 'Biometric Cloud Push API requires Advance Plan or higher.' });
@@ -2036,19 +2198,16 @@ async function startServer() {
 
     const cleanBioId = String(biometricId || '').trim();
     const emp = db.employees.find(
-      (e) => (e.tenantId || 'tenant-1') === tenantId && e.biometricId === cleanBioId
+      (e) =>
+        (e.tenantId || 'tenant-1') === tenantId &&
+        e.biometricId === cleanBioId &&
+        e.status === 'Active'
     );
     if (!emp) {
-      return res.status(404).json({ error: `No employee mapped to Biometric ID "${cleanBioId}".` });
+      return res.status(404).json({ error: `No active employee mapped to Biometric ID "${cleanBioId}".` });
     }
 
-    const punchDateObj = timestamp ? new Date(timestamp) : new Date();
-    const dateStr = !Number.isNaN(punchDateObj.getTime())
-      ? punchDateObj.toISOString().slice(0, 10)
-      : new Date().toISOString().slice(0, 10);
-    const timeStr = !Number.isNaN(punchDateObj.getTime())
-      ? `${String(punchDateObj.getHours()).padStart(2, '0')}:${String(punchDateObj.getMinutes()).padStart(2, '0')}`
-      : '09:00';
+    const { date: dateStr, time: timeStr } = formatIstDateTime(timestamp);
 
     const shift = db.shifts.find((s) => s.id === emp.shiftId);
     const existingIdx = db.attendance.findIndex(
@@ -2063,7 +2222,13 @@ async function startServer() {
       ].sort();
       const signIn = punches[0];
       const signOut = punches.length > 1 ? punches[punches.length - 1] : null;
-      const metrics = computeAttendanceMetrics(signIn, signOut, shift, existing.breakMinutes || 0);
+      const metrics = computeAttendanceMetrics(
+        signIn,
+        signOut,
+        shift,
+        existing.breakMinutes || 0,
+        tenant.payrollRules.lateGraceMinutes
+      );
       record = {
         ...existing,
         signIn,
@@ -2078,7 +2243,13 @@ async function startServer() {
       };
       db.attendance[existingIdx] = record;
     } else {
-      const metrics = computeAttendanceMetrics(timeStr, null, shift, shift?.breakMinutes || 0);
+      const metrics = computeAttendanceMetrics(
+        timeStr,
+        null,
+        shift,
+        shift?.breakMinutes || 0,
+        tenant.payrollRules.lateGraceMinutes
+      );
       record = {
         id: `att-${crypto.randomUUID().slice(0, 6)}`,
         tenantId,

@@ -215,11 +215,23 @@ export const PayslipModal: React.FC<PayslipModalProps> = ({
               </div>
               <div className="divide-y divide-slate-100 px-4 text-xs">
                 <div className="flex justify-between py-2">
-                  <span>{tx(lang, 'Provident Fund (PF 12%)', 'پراویڈنٹ فنڈ (PF 12%)')}</span>
+                  <span>
+                    {tx(
+                      lang,
+                      `Provident Fund (PF ${tenant.payrollRules.pfEmployeePercent}%)`,
+                      `پراویڈنٹ فنڈ (PF ${tenant.payrollRules.pfEmployeePercent}%)`
+                    )}
+                  </span>
                   <span className="font-mono font-semibold tabular-nums">{formatCurrencyINR(item.pfDeduction)}</span>
                 </div>
                 <div className="flex justify-between py-2">
-                  <span>{tx(lang, 'ESIC (0.75%)', 'ای ایس آئی سی (0.75%)')}</span>
+                  <span>
+                    {tx(
+                      lang,
+                      `ESIC (${tenant.payrollRules.esicPercent}%)`,
+                      `ای ایس آئی سی (${tenant.payrollRules.esicPercent}%)`
+                    )}
+                  </span>
                   <span className="font-mono font-semibold tabular-nums">{formatCurrencyINR(item.esicDeduction)}</span>
                 </div>
                 <div className="flex justify-between py-2">

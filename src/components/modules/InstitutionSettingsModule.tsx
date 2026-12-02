@@ -35,7 +35,9 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
   const [geofence, setGeofence] = useState(tenant.geofence);
   const [rules, setRules] = useState(tenant.payrollRules);
   const [leavePolicy, setLeavePolicy] = useState(defaultPolicy);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [whatsappEnabled, setWhatsappEnabled] = useState(Boolean(tenant.whatsappEnabled));
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   // Sync when tenant switches
@@ -47,6 +49,7 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
     setBranchesText(tenant.branches.join(', '));
     setGeofence(tenant.geofence);
     setRules(tenant.payrollRules);
+    setWhatsappEnabled(Boolean(tenant.whatsappEnabled));
     setLeavePolicy(
       tenant.leavePolicy || {
         casualLeavesPerYear: 12,
@@ -83,33 +86,39 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
     e.preventDefault();
     setSaving(true);
     setNotice(null);
+    const parsedBranches = branchesText
+      .split(',')
+      .map((b) => b.trim())
+      .filter(Boolean);
     try {
       await apiRequest('/api/settings', {
         method: 'PUT',
         body: JSON.stringify({
-          institutionName,
+          institutionName: institutionName.trim(),
           institutionAddress,
           institutionPhone,
           institutionEmail,
-          branches: branchesText
-            .split(',')
-            .map((b) => b.trim())
-            .filter(Boolean),
+          branches: parsedBranches.length > 0 ? parsedBranches : ['Main Campus'],
           geofence,
           payrollRules: rules,
           leavePolicy,
+          whatsappEnabled,
         }),
       });
-      setNotice(
-        tx(
+      setNotice({
+        type: 'success',
+        text: tx(
           lang,
           'Institution setup, statutory payroll rules, and campus GPS geofence updated.',
           'ادارے کی تفصیلات، تنخواہ کے قواعد اور کیمپس جی پی ایس جیو فینس محفوظ ہو گئے۔'
-        )
-      );
+        ),
+      });
       await onRefresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : tx(lang, 'Save failed.', 'محفوظ نہیں ہو سکا۔'));
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Save failed.', 'محفوظ نہیں ہو سکا۔'),
+      });
     } finally {
       setSaving(false);
     }
@@ -143,20 +152,25 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
       setNewUsername('');
       setNewDisplayName('');
       setNewPassword('');
-      setNotice(
-        tx(
+      setNotice({
+        type: 'success',
+        text: tx(
           lang,
           'Role-based administrative staff ID created.',
           'نیا انتظامی صارف اکاؤنٹ تیار کر دیا گیا ہے۔'
-        )
-      );
+        ),
+      });
       await onRefresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : tx(lang, 'Could not create account.', 'اکاؤنٹ نہیں بن سکا۔'));
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Could not create account.', 'اکاؤنٹ نہیں بن سکا۔'),
+      });
     }
   };
 
   const openEditAccount = (acc: StaffAccountInfo) => {
+    setModalError(null);
     setEditingAccount(acc);
     setEditAccForm({
       displayName: acc.displayName,
@@ -171,6 +185,7 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
     e.preventDefault();
     if (!editingAccount) return;
     setNotice(null);
+    setModalError(null);
     try {
       await apiRequest(`/api/staff-accounts/${editingAccount.id}`, {
         method: 'PUT',
@@ -183,25 +198,34 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
         }),
       });
       setEditingAccount(null);
-      setNotice(
-        tx(
+      setNotice({
+        type: 'success',
+        text: tx(
           lang,
           `Updated authority account "${editingAccount.username}".`,
           `انتظامی اکاؤنٹ "${editingAccount.username}" اپ ڈیٹ کر دیا گیا ہے۔`
-        )
-      );
+        ),
+      });
       await onRefresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : tx(lang, 'Update failed.', 'اپ ڈیٹ ناکام رہا۔'));
+      setModalError(err instanceof Error ? err.message : tx(lang, 'Update failed.', 'اپ ڈیٹ ناکام رہا۔'));
     }
   };
 
   const handleToggleAccount = async (acc: StaffAccountInfo) => {
-    await apiRequest(`/api/staff-accounts/${acc.id}`, {
-      method: 'PUT',
-      body: JSON.stringify({ active: !acc.active }),
-    });
-    await onRefresh();
+    setNotice(null);
+    try {
+      await apiRequest(`/api/staff-accounts/${acc.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ active: !acc.active }),
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Status update failed.', 'تبدیلی ناکام رہی۔'),
+      });
+    }
   };
 
   return (
@@ -224,8 +248,14 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
       </div>
 
       {notice && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
-          {notice}
+        <div
+          className={`rounded-lg border px-4 py-3 text-sm font-medium ${
+            notice.type === 'error'
+              ? 'border-red-200 bg-red-50 text-red-800'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          }`}
+        >
+          {notice.text}
         </div>
       )}
 
@@ -443,19 +473,30 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
             </div>
 
             <div className="space-y-2 rounded-lg border border-slate-100 p-3">
-              <label className="flex items-center gap-2 font-semibold text-[#072f5e]">
-                <input
-                  type="checkbox"
-                  checked={rules.professionalTaxEnabled}
-                  onChange={(e) => setRules({ ...rules, professionalTaxEnabled: e.target.checked })}
-                />
-                <span>{tx(lang, 'Professional Tax & TDS', 'پروفیشنل ٹیکس اور TDS')}</span>
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center gap-2 font-semibold text-[#072f5e]">
+                  <input
+                    type="checkbox"
+                    checked={rules.professionalTaxEnabled}
+                    onChange={(e) => setRules({ ...rules, professionalTaxEnabled: e.target.checked })}
+                  />
+                  <span>{tx(lang, 'PT', 'PT')}</span>
+                </label>
+                <label className="flex items-center gap-2 font-semibold text-[#072f5e]">
+                  <input
+                    type="checkbox"
+                    checked={rules.tdsEnabled}
+                    onChange={(e) => setRules({ ...rules, tdsEnabled: e.target.checked })}
+                  />
+                  <span>{tx(lang, 'TDS', 'TDS')}</span>
+                </label>
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <span className="text-slate-500">{tx(lang, 'PT ₹/mo', 'ماہانہ PT ₹')}</span>
                   <input
                     type="number"
+                    min={0}
                     value={rules.professionalTaxAmount}
                     onChange={(e) => setRules({ ...rules, professionalTaxAmount: Number(e.target.value) })}
                     className="mt-1 w-full rounded border border-slate-200 bg-[#eef4fc] px-2 py-1.5 font-mono"
@@ -465,6 +506,7 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   <span className="text-slate-500">{tx(lang, 'TDS %', 'TDS فیصد')}</span>
                   <input
                     type="number"
+                    min={0}
                     step="0.5"
                     value={rules.tdsPercent}
                     onChange={(e) => setRules({ ...rules, tdsPercent: Number(e.target.value) })}
@@ -476,13 +518,36 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
 
             <div className="space-y-2 rounded-lg border border-slate-100 p-3">
               <div className="font-semibold text-[#072f5e]">
-                {tx(lang, 'Late Fine & Overtime', 'تاخیر جرمانہ اور اوور ٹائم')}
+                {tx(lang, 'Late Grace, Fine & Overtime', 'رعایتی منٹ، تاخیر جرمانہ اور اوور ٹائم')}
               </div>
               <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <span className="text-slate-500">{tx(lang, 'Grace (min)', 'رعایت (منٹ)')}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={180}
+                    value={rules.lateGraceMinutes ?? 10}
+                    onChange={(e) => setRules({ ...rules, lateGraceMinutes: Math.max(0, Number(e.target.value)) })}
+                    className="mt-1 w-full rounded border border-slate-200 bg-[#eef4fc] px-2 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <span className="text-slate-500">{tx(lang, 'Work Days/Mo', 'ماہانہ ایام کار')}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    value={rules.workingDaysPerMonth ?? 26}
+                    onChange={(e) => setRules({ ...rules, workingDaysPerMonth: Math.max(1, Number(e.target.value)) })}
+                    className="mt-1 w-full rounded border border-slate-200 bg-[#eef4fc] px-2 py-1.5 font-mono"
+                  />
+                </div>
                 <div>
                   <span className="text-slate-500">{tx(lang, 'Fine ₹/min', 'جرمانہ ₹/منٹ')}</span>
                   <input
                     type="number"
+                    min={0}
                     value={rules.lateFinePerMinute}
                     onChange={(e) => setRules({ ...rules, lateFinePerMinute: Number(e.target.value) })}
                     className="mt-1 w-full rounded border border-slate-200 bg-[#eef4fc] px-2 py-1.5 font-mono"
@@ -492,6 +557,7 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   <span className="text-slate-500">{tx(lang, 'OT Mult (x)', 'اوور ٹائم گنا (x)')}</span>
                   <input
                     type="number"
+                    min={0}
                     step="0.25"
                     value={rules.overtimeRateMultiplier}
                     onChange={(e) => setRules({ ...rules, overtimeRateMultiplier: Number(e.target.value) })}
@@ -499,6 +565,14 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   />
                 </div>
               </div>
+              <label className="flex items-center gap-2 pt-1 font-semibold text-[#072f5e]">
+                <input
+                  type="checkbox"
+                  checked={whatsappEnabled}
+                  onChange={(e) => setWhatsappEnabled(e.target.checked)}
+                />
+                <span>{tx(lang, 'Enable WhatsApp Payslip & Late Alerts', 'واٹس ایپ پے سلپ اور تاخیر الرٹس فعال کریں')}</span>
+              </label>
             </div>
           </div>
         </div>
@@ -807,6 +881,11 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {modalError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                {modalError}
+              </div>
+            )}
             <div className="space-y-3 text-xs">
               <div>
                 <label className="block font-semibold mb-1">{tx(lang, 'Display Name', 'مکمل نام')}</label>

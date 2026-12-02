@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Check,
   Clock,
@@ -29,7 +29,7 @@ import type {
 } from '../../types/erp';
 import type { PlanCapabilities } from '../../utils/planMatrix';
 import { apiRequest } from '../../utils/api';
-import { formatMinutesAsHours } from '../../utils/security';
+import { formatMinutesAsHours, getLocalTodayDate } from '../../utils/security';
 
 export const ShiftsModule: React.FC<{
   tenant: TenantConfig;
@@ -42,44 +42,68 @@ export const ShiftsModule: React.FC<{
   const [code, setCode] = useState('');
   const [startTime, setStartTime] = useState('09:00');
   const [endTime, setEndTime] = useState('17:00');
-  const [graceMinutes, setGraceMinutes] = useState(10);
+  const [graceMinutes, setGraceMinutes] = useState(tenant.payrollRules.lateGraceMinutes ?? 10);
   const [breakMinutes, setBreakMinutes] = useState(30);
+  const [halfDayHours, setHalfDayHours] = useState(4);
+  const [fullDayHours, setFullDayHours] = useState(8);
   const [branch, setBranch] = useState(tenant.branches[0] || 'Main Campus');
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const [editingShift, setEditingShift] = useState<Shift | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
   const [editForm, setEditForm] = useState({
     name: '',
     code: '',
     startTime: '09:00',
     endTime: '17:00',
-    graceMinutes: 10,
+    graceMinutes: tenant.payrollRules.lateGraceMinutes ?? 10,
     breakMinutes: 30,
     halfDayHours: 4,
     fullDayHours: 8,
     branch: tenant.branches[0] || 'Main Campus',
   });
 
+  useEffect(() => {
+    setBranch(tenant.branches[0] || 'Main Campus');
+    setGraceMinutes(tenant.payrollRules.lateGraceMinutes ?? 10);
+  }, [tenant]);
+
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiRequest('/api/shifts', {
-      method: 'POST',
-      body: JSON.stringify({
-        name,
-        code,
-        startTime,
-        endTime,
-        graceMinutes,
-        breakMinutes,
-        branch,
-      }),
-    });
-    setName('');
-    setCode('');
-    setShowAdd(false);
-    await onRefresh();
+    setNotice(null);
+    try {
+      await apiRequest('/api/shifts', {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          code,
+          startTime,
+          endTime,
+          graceMinutes,
+          breakMinutes,
+          halfDayHours,
+          fullDayHours,
+          branch,
+        }),
+      });
+      setName('');
+      setCode('');
+      setShowAdd(false);
+      setNotice({
+        type: 'success',
+        text: tx(lang, `Shift "${name}" created.`, `شفٹ "${name}" محفوظ کر دی گئی۔`),
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Could not save shift.', 'شفٹ محفوظ نہیں ہو سکی۔'),
+      });
+    }
   };
 
   const openEditShift = (s: Shift) => {
+    setEditError(null);
     setEditingShift(s);
     setEditForm({
       name: s.name,
@@ -97,12 +121,39 @@ export const ShiftsModule: React.FC<{
   const handleUpdateShift = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingShift) return;
-    await apiRequest(`/api/shifts/${editingShift.id}`, {
-      method: 'PUT',
-      body: JSON.stringify(editForm),
-    });
-    setEditingShift(null);
-    await onRefresh();
+    setEditError(null);
+    try {
+      await apiRequest(`/api/shifts/${editingShift.id}`, {
+        method: 'PUT',
+        body: JSON.stringify(editForm),
+      });
+      const updatedName = editForm.name;
+      setEditingShift(null);
+      setNotice({
+        type: 'success',
+        text: tx(lang, `Updated shift "${updatedName}".`, `شفٹ "${updatedName}" اپ ڈیٹ ہو گئی۔`),
+      });
+      await onRefresh();
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : tx(lang, 'Could not update shift.', 'شفٹ اپ ڈیٹ نہیں ہو سکی۔'));
+    }
+  };
+
+  const handleDeleteShift = async (s: Shift) => {
+    setNotice(null);
+    try {
+      await apiRequest(`/api/shifts/${s.id}`, { method: 'DELETE' });
+      setNotice({
+        type: 'success',
+        text: tx(lang, `Shift "${s.name}" removed.`, `شفٹ "${s.name}" حذف کر دی گئی۔`),
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Could not delete shift.', 'شفٹ حذف نہیں ہو سکی۔'),
+      });
+    }
   };
 
   return (
@@ -129,6 +180,18 @@ export const ShiftsModule: React.FC<{
           <span>{tx(lang, 'Add Shift', 'نئی شفٹ شامل کریں')}</span>
         </button>
       </div>
+
+      {notice && (
+        <div
+          className={`rounded-lg border px-4 py-3 text-sm font-medium ${
+            notice.type === 'error'
+              ? 'border-red-200 bg-red-50 text-red-700'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          }`}
+        >
+          {notice.text}
+        </div>
+      )}
 
       {showAdd && (
         <form
@@ -203,6 +266,26 @@ export const ShiftsModule: React.FC<{
               />
             </div>
           </div>
+          <div>
+            <label className="block font-semibold mb-1">{tx(lang, 'Half Day Hours', 'نصف دن کے گھنٹے')}</label>
+            <input
+              type="number"
+              step="0.5"
+              value={halfDayHours}
+              onChange={(e) => setHalfDayHours(Number(e.target.value))}
+              className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 font-mono"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold mb-1">{tx(lang, 'Full Day Hours', 'مکمل دن کے گھنٹے')}</label>
+            <input
+              type="number"
+              step="0.5"
+              value={fullDayHours}
+              onChange={(e) => setFullDayHours(Number(e.target.value))}
+              className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 font-mono"
+            />
+          </div>
           <div className="sm:col-span-3 flex justify-end gap-2">
             <button
               type="button"
@@ -240,10 +323,7 @@ export const ShiftsModule: React.FC<{
                 </button>
                 <button
                   type="button"
-                  onClick={async () => {
-                    await apiRequest(`/api/shifts/${s.id}`, { method: 'DELETE' });
-                    await onRefresh();
-                  }}
+                  onClick={() => handleDeleteShift(s)}
                   className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
                   title={tx(lang, 'Delete Shift', 'شفٹ حذف کریں')}
                 >
@@ -285,6 +365,11 @@ export const ShiftsModule: React.FC<{
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {editError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                {editError}
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
               <div className="sm:col-span-2">
                 <label className="block font-semibold mb-1">{tx(lang, 'Shift Name', 'شفٹ کا نام')}</label>
@@ -401,57 +486,88 @@ export const AttendanceModule: React.FC<{
   lang: Language;
   onRefresh: () => Promise<void>;
 }> = ({ employees, attendance, corrections, capabilities, lang, onRefresh }) => {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getLocalTodayDate();
   const [empId, setEmpId] = useState(employees[0]?.employeeId || '');
   const [date, setDate] = useState(today);
   const [signIn, setSignIn] = useState('08:30');
   const [signOut, setSignOut] = useState('15:30');
   const [status, setStatus] = useState<AttendanceRecord['status']>('Present');
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const [correcting, setCorrecting] = useState<AttendanceRecord | null>(null);
   const [newIn, setNewIn] = useState('');
   const [newOut, setNewOut] = useState('');
   const [reason, setReason] = useState('');
+  const [correctionError, setCorrectionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (employees.length > 0 && !employees.some((e) => e.employeeId === empId)) {
+      setEmpId(employees[0].employeeId);
+    }
+  }, [employees, empId]);
 
   const handleManualLog = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiRequest('/api/attendance/manual', {
-      method: 'POST',
-      body: JSON.stringify({ employeeId: empId, date, signIn, signOut, status }),
-    });
-    setNotice(
-      tx(
-        lang,
-        `Attendance recorded for ${empId} on ${date}.`,
-        `${empId} کی حاضری بتاریخ ${date} درج کر دی گئی۔`
-      )
-    );
-    await onRefresh();
+    setNotice(null);
+    if (!empId) {
+      setNotice({
+        type: 'error',
+        text: tx(lang, 'Select an employee first.', 'پہلے کسی ملازم کو منتخب کریں۔'),
+      });
+      return;
+    }
+    try {
+      await apiRequest('/api/attendance/manual', {
+        method: 'POST',
+        body: JSON.stringify({ employeeId: empId, date, signIn, signOut, status }),
+      });
+      setNotice({
+        type: 'success',
+        text: tx(
+          lang,
+          `Attendance recorded for ${empId} on ${date}.`,
+          `${empId} کی حاضری بتاریخ ${date} درج کر دی گئی۔`
+        ),
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Could not mark attendance.', 'حاضری درج نہیں ہو سکی۔'),
+      });
+    }
   };
 
   const handleCorrectionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!correcting) return;
-    await apiRequest('/api/attendance/correction', {
-      method: 'POST',
-      body: JSON.stringify({
-        attendanceId: correcting.id,
-        newSignIn: newIn || null,
-        newSignOut: newOut || null,
-        reason,
-      }),
-    });
-    setCorrecting(null);
-    setReason('');
-    setNotice(
-      tx(
-        lang,
-        'Attendance corrected and recorded in immutable Audit Log.',
-        'حاضری کی تصحیح کر دی گئی اور سیکیورٹی آڈٹ لاگ میں درج ہو گئی۔'
-      )
-    );
-    await onRefresh();
+    setCorrectionError(null);
+    try {
+      await apiRequest('/api/attendance/correction', {
+        method: 'POST',
+        body: JSON.stringify({
+          attendanceId: correcting.id,
+          newSignIn: newIn || null,
+          newSignOut: newOut || null,
+          reason,
+        }),
+      });
+      setCorrecting(null);
+      setReason('');
+      setNotice({
+        type: 'success',
+        text: tx(
+          lang,
+          'Attendance corrected and recorded in immutable Audit Log.',
+          'حاضری کی تصحیح کر دی گئی اور سیکیورٹی آڈٹ لاگ میں درج ہو گئی۔'
+        ),
+      });
+      await onRefresh();
+    } catch (err) {
+      setCorrectionError(
+        err instanceof Error ? err.message : tx(lang, 'Correction failed.', 'تصحیح محفوظ نہیں ہو سکی۔')
+      );
+    }
   };
 
   return (
@@ -470,8 +586,14 @@ export const AttendanceModule: React.FC<{
       </div>
 
       {notice && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
-          {notice}
+        <div
+          className={`rounded-lg border px-4 py-3 text-sm font-medium ${
+            notice.type === 'error'
+              ? 'border-red-200 bg-red-50 text-red-700'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          }`}
+        >
+          {notice.text}
         </div>
       )}
 
@@ -531,6 +653,7 @@ export const AttendanceModule: React.FC<{
             <option value="Late">{translateStatus('Late', lang)}</option>
             <option value="Half Day">{translateStatus('Half Day', lang)}</option>
             <option value="Absent">{translateStatus('Absent', lang)}</option>
+            <option value="On Leave">{translateStatus('On Leave', lang)}</option>
           </select>
           <button
             type="submit"
@@ -600,6 +723,7 @@ export const AttendanceModule: React.FC<{
                     <button
                       type="button"
                       onClick={() => {
+                        setCorrectionError(null);
                         setCorrecting(rec);
                         setNewIn(rec.signIn || '09:00');
                         setNewOut(rec.signOut || '17:00');
@@ -646,6 +770,11 @@ export const AttendanceModule: React.FC<{
             <h3 className="text-base font-bold text-[#072f5e]">
               {tx(lang, 'Correct Attendance', 'حاضری کی تصحیح')} · {correcting.employeeName} ({correcting.date})
             </h3>
+            {correctionError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                {correctionError}
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3 text-xs">
               <div>
                 <label className="block font-semibold mb-1">{tx(lang, 'New Sign-In', 'نیا وقتِ آمد')}</label>
@@ -696,7 +825,7 @@ export const LeavesModule: React.FC<{
   lang: Language;
   onRefresh: () => Promise<void>;
 }> = ({ tenant, employees, leaves, lang, onRefresh }) => {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getLocalTodayDate();
   const [showAdd, setShowAdd] = useState(false);
   const [empId, setEmpId] = useState(employees[0]?.employeeId || '');
   const [leaveType, setLeaveType] = useState<LeaveRequest['leaveType']>('Casual');
@@ -704,40 +833,84 @@ export const LeavesModule: React.FC<{
   const [toDate, setToDate] = useState(today);
   const [reason, setReason] = useState('');
   const [approveImmediately, setApproveImmediately] = useState(true);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (employees.length > 0 && !employees.some((e) => e.employeeId === empId)) {
+      setEmpId(employees[0].employeeId);
+    }
+  }, [employees, empId]);
 
   const handleDecision = async (id: string, status: 'Approved' | 'Rejected') => {
-    await apiRequest(`/api/leaves/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify({ status }),
-    });
-    await onRefresh();
+    setNotice(null);
+    try {
+      await apiRequest(`/api/leaves/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ status }),
+      });
+      setNotice({
+        type: 'success',
+        text: tx(lang, `Leave marked as ${status}.`, `رخصت کی کیفیت "${translateStatus(status, lang)}" کر دی گئی۔`),
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Could not update leave status.', 'رخصت کی کیفیت تبدیل نہیں ہو سکی۔'),
+      });
+    }
   };
 
   const handleDeleteLeave = async (id: string) => {
-    await apiRequest(`/api/leaves/${id}`, { method: 'DELETE' });
-    setNotice(tx(lang, 'Leave request deleted.', 'رخصت کی درخواست حذف کر دی گئی۔'));
-    await onRefresh();
+    setNotice(null);
+    try {
+      await apiRequest(`/api/leaves/${id}`, { method: 'DELETE' });
+      setNotice({ type: 'success', text: tx(lang, 'Leave request deleted.', 'رخصت کی درخواست حذف کر دی گئی۔') });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Could not delete leave.', 'رخصت حذف نہیں ہو سکی۔'),
+      });
+    }
   };
 
   const handleCreateLeave = async (e: React.FormEvent) => {
     e.preventDefault();
     setNotice(null);
-    await apiRequest('/api/leaves', {
-      method: 'POST',
-      body: JSON.stringify({
-        employeeId: empId,
-        leaveType,
-        fromDate,
-        toDate,
-        reason,
-        status: approveImmediately ? 'Approved' : 'Pending',
-      }),
-    });
-    setReason('');
-    setShowAdd(false);
-    setNotice(tx(lang, 'Leave record added.', 'رخصت کا اندراج مکمل ہو گیا۔'));
-    await onRefresh();
+    if (!empId) {
+      setNotice({ type: 'error', text: tx(lang, 'Select an employee first.', 'پہلے کسی ملازم کو منتخب کریں۔') });
+      return;
+    }
+    if (toDate < fromDate) {
+      setNotice({
+        type: 'error',
+        text: tx(lang, 'To Date cannot be earlier than From Date.', 'آخری تاریخ ابتدائی تاریخ سے پہلے نہیں ہو سکتی۔'),
+      });
+      return;
+    }
+    try {
+      await apiRequest('/api/leaves', {
+        method: 'POST',
+        body: JSON.stringify({
+          employeeId: empId,
+          leaveType,
+          fromDate,
+          toDate,
+          reason,
+          status: approveImmediately ? 'Approved' : 'Pending',
+        }),
+      });
+      setReason('');
+      setShowAdd(false);
+      setNotice({ type: 'success', text: tx(lang, 'Leave record added.', 'رخصت کا اندراج مکمل ہو گیا۔') });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Could not add leave record.', 'رخصت کا اندراج نہیں ہو سکا۔'),
+      });
+    }
   };
 
   return (
@@ -793,8 +966,14 @@ export const LeavesModule: React.FC<{
       )}
 
       {notice && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
-          {notice}
+        <div
+          className={`rounded-lg border px-4 py-3 text-sm font-medium ${
+            notice.type === 'error'
+              ? 'border-red-200 bg-red-50 text-red-700'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          }`}
+        >
+          {notice.text}
         </div>
       )}
 

@@ -16,7 +16,13 @@ import type {
   WorkReport,
 } from '../types/erp';
 import { getPlanCapabilities } from './planMatrix';
-import { calculateDistanceMeters, unsanitizeImportedCsvCell } from './security';
+import {
+  calculateDistanceMeters,
+  calculateMonthLeaveBreakdown,
+  formatIstDateTime,
+  getLocalTodayDate,
+  parseCsvLine,
+} from './security';
 
 const STORAGE_KEY = 'staffpay_netlify_erp_state_v2';
 const LOCK_KEY = 'staffpay_netlify_lockouts_v1';
@@ -284,11 +290,18 @@ function timeToMinutes(hhmm: string): number {
   return (h || 0) * 60 + (m || 0);
 }
 
-function computeMetrics(signIn: string | null, signOut: string | null, shift: Shift | undefined, breakMin = 0) {
+function computeMetrics(
+  signIn: string | null,
+  signOut: string | null,
+  shift: Shift | undefined,
+  breakMin = 0,
+  tenantGrace?: number
+) {
   if (!signIn) return { workingMinutes: 0, lateMinutes: 0, overtimeMinutes: 0, status: 'Absent' as const };
   const sMin = timeToMinutes(shift?.startTime || '09:00');
   const eMin = timeToMinutes(shift?.endTime || '17:00');
-  const grace = shift?.graceMinutes ?? 10;
+  const shiftGrace = shift?.graceMinutes ?? 10;
+  const grace = typeof tenantGrace === 'number' ? Math.max(shiftGrace, tenantGrace) : shiftGrace;
   const inMin = timeToMinutes(signIn);
   const lateMinutes = inMin > sMin + grace ? inMin - sMin : 0;
   let workingMinutes = 0;
@@ -298,8 +311,55 @@ function computeMetrics(signIn: string | null, signOut: string | null, shift: Sh
     workingMinutes = Math.max(0, outMin - inMin - breakMin);
     if (outMin > eMin) overtimeMinutes = outMin - eMin;
   }
-  const status = signOut && shift && workingMinutes < shift.halfDayHours * 60 ? ('Half Day' as const) : lateMinutes > 0 ? ('Late' as const) : ('Present' as const);
+  const status =
+    signOut && shift && workingMinutes < shift.halfDayHours * 60
+      ? ('Half Day' as const)
+      : lateMinutes > 0
+      ? ('Late' as const)
+      : ('Present' as const);
   return { workingMinutes, lateMinutes, overtimeMinutes, status };
+}
+
+function syncLocalApprovedLeaveToAttendance(
+  state: LocalState,
+  tenantId: string,
+  emp: Employee,
+  fromDate: string,
+  toDate: string
+): void {
+  const start = new Date(`${fromDate}T00:00:00Z`);
+  const end = new Date(`${(!toDate || toDate < fromDate ? fromDate : toDate)}T00:00:00Z`);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return;
+  const cur = new Date(start.getTime());
+  let steps = 0;
+  while (cur.getTime() <= end.getTime() && steps < 60) {
+    const ds = cur.toISOString().slice(0, 10);
+    const exists = state.attendance.some(
+      (a) => (a.tenantId || 'tenant-1') === tenantId && a.employeeId === emp.employeeId && a.date === ds
+    );
+    if (!exists) {
+      state.attendance.unshift({
+        tenantId,
+        id: `att-${Date.now()}-${steps}`,
+        employeeId: emp.employeeId,
+        employeeName: emp.name,
+        biometricId: emp.biometricId,
+        branch: emp.branch,
+        date: ds,
+        shiftId: emp.shiftId,
+        signIn: null,
+        signOut: null,
+        breakMinutes: 0,
+        workingMinutes: 0,
+        lateMinutes: 0,
+        overtimeMinutes: 0,
+        status: 'On Leave',
+        source: 'Manual',
+      });
+    }
+    cur.setUTCDate(cur.getUTCDate() + 1);
+    steps++;
+  }
 }
 
 function computeLocalPayrollRun(
@@ -315,34 +375,97 @@ function computeLocalPayrollRun(
   const caps = getPlanCapabilities(tenant.saasPlan);
   const r = tenant.payrollRules;
   const wd = Math.max(1, r.workingDaysPerMonth);
-  const items = employees.filter((e) => e.status === 'Active').map((emp) => {
-    const mAtt = attendance.filter((a) => a.employeeId === emp.employeeId && a.date.startsWith(month));
-    const lvDays = leaves.filter((l) => l.employeeId === emp.employeeId && l.status === 'Approved' && l.fromDate.startsWith(month)).reduce((s, l) => s + l.days, 0);
-    const presentDays = mAtt.length > 0 ? Math.min(wd, Math.max(mAtt.length, wd - 2)) : Math.max(0, wd - lvDays);
-    const absentDays = Math.max(0, wd - presentDays - lvDays);
-    const lateMinutes = mAtt.reduce((s, a) => s + a.lateMinutes, 0);
-    const overtimeMinutes = mAtt.reduce((s, a) => s + a.overtimeMinutes, 0);
-    const daily = emp.monthlySalary / wd;
-    const earnedBasic = Math.round(daily * (presentDays + lvDays));
-    const overtimePay = caps.lateFineAndOvertime ? Math.round((overtimeMinutes / 60) * (daily / 8) * r.overtimeRateMultiplier) : 0;
-    const lateFineDeduction = caps.lateFineAndOvertime ? Math.round(lateMinutes * r.lateFinePerMinute) : 0;
-    const pfDeduction = caps.indianStatutoryPayroll && r.pfEnabled ? Math.round(Math.min(earnedBasic, 15000) * (r.pfEmployeePercent / 100)) : 0;
-    const esicDeduction = caps.indianStatutoryPayroll && r.esicEnabled && emp.monthlySalary <= r.esicWageCeiling ? Math.round(earnedBasic * (r.esicPercent / 100)) : 0;
-    const professionalTax = caps.indianStatutoryPayroll && r.professionalTaxEnabled && earnedBasic >= 15000 ? r.professionalTaxAmount : 0;
-    const tdsDeduction = caps.indianStatutoryPayroll && r.tdsEnabled && emp.monthlySalary >= 50000 ? Math.round(earnedBasic * (r.tdsPercent / 100)) : 0;
-    const grossEarnings = earnedBasic + overtimePay;
-    const totalDeductions = lateFineDeduction + pfDeduction + esicDeduction + professionalTax + tdsDeduction;
-    return {
-      employeeId: emp.employeeId, employeeName: emp.name, department: emp.department, designation: emp.designation,
-      branch: emp.branch, bankName: emp.bankName, accountNo: emp.accountNo, ifsc: emp.ifsc, pan: emp.pan, uan: emp.uan,
-      baseMonthlySalary: emp.monthlySalary, presentDays, absentDays, leaveDays: lvDays, lateMinutes, overtimeMinutes,
-      earnedBasic, overtimePay, bonusAllowance: 0, lateFineDeduction, advanceLoanDeduction: 0,
-      pfDeduction, esicDeduction, professionalTax, tdsDeduction, grossEarnings, totalDeductions,
-      netPayable: Math.max(0, grossEarnings - totalDeductions),
-    };
-  });
+  const grace = Math.max(0, Number(r.lateGraceMinutes ?? 0));
+  const items = employees
+    .filter((e) => e.status === 'Active')
+    .map((emp) => {
+      const mAtt = attendance.filter((a) => a.employeeId === emp.employeeId && a.date.startsWith(month));
+      const mLeaves = leaves.filter((l) => l.employeeId === emp.employeeId && l.status === 'Approved');
+      const { paidLeaveDays, unpaidLeaveDays } = calculateMonthLeaveBreakdown(mLeaves, mAtt, month);
+
+      const fullWorked = mAtt.filter((a) => a.status === 'Present' || a.status === 'Late').length;
+      const halfWorked = mAtt.filter((a) => a.status === 'Half Day').length * 0.5;
+      const explicitWorked = fullWorked + halfWorked;
+      const markedWorkOrAbsentLogs = mAtt.filter((a) => a.status !== 'On Leave').length;
+
+      const presentDays =
+        markedWorkOrAbsentLogs > 0
+          ? Math.min(wd, explicitWorked)
+          : Math.max(0, wd - paidLeaveDays - unpaidLeaveDays);
+      const totalApprovedLeaveDays = paidLeaveDays + unpaidLeaveDays;
+      const absentDays = Math.max(0, wd - presentDays - totalApprovedLeaveDays);
+
+      const lateMinutes = mAtt.reduce(
+        (s, a) => s + (a.lateMinutes > grace ? a.lateMinutes : 0),
+        0
+      );
+      const overtimeMinutes = mAtt.reduce((s, a) => s + a.overtimeMinutes, 0);
+      const daily = emp.monthlySalary / wd;
+      const payableDays = Math.min(wd, presentDays + paidLeaveDays);
+      const earnedBasic = Math.round(daily * payableDays);
+      const overtimePay = caps.lateFineAndOvertime
+        ? Math.round((overtimeMinutes / 60) * (daily / 8) * r.overtimeRateMultiplier)
+        : 0;
+      const lateFineDeduction = caps.lateFineAndOvertime
+        ? Math.round(lateMinutes * r.lateFinePerMinute)
+        : 0;
+      const pfDeduction =
+        caps.indianStatutoryPayroll && r.pfEnabled
+          ? Math.round(Math.min(earnedBasic, 15000) * (r.pfEmployeePercent / 100))
+          : 0;
+      const esicDeduction =
+        caps.indianStatutoryPayroll && r.esicEnabled && emp.monthlySalary <= r.esicWageCeiling
+          ? Math.round(earnedBasic * (r.esicPercent / 100))
+          : 0;
+      const professionalTax =
+        caps.indianStatutoryPayroll && r.professionalTaxEnabled && earnedBasic >= 15000
+          ? r.professionalTaxAmount
+          : 0;
+      const tdsDeduction =
+        caps.indianStatutoryPayroll && r.tdsEnabled && emp.monthlySalary >= 50000
+          ? Math.round(earnedBasic * (r.tdsPercent / 100))
+          : 0;
+      const grossEarnings = earnedBasic + overtimePay;
+      const totalDeductions =
+        lateFineDeduction + pfDeduction + esicDeduction + professionalTax + tdsDeduction;
+      return {
+        employeeId: emp.employeeId,
+        employeeName: emp.name,
+        department: emp.department,
+        designation: emp.designation,
+        branch: emp.branch,
+        bankName: emp.bankName,
+        accountNo: emp.accountNo,
+        ifsc: emp.ifsc,
+        pan: emp.pan,
+        uan: emp.uan,
+        baseMonthlySalary: emp.monthlySalary,
+        presentDays,
+        absentDays,
+        leaveDays: totalApprovedLeaveDays,
+        lateMinutes,
+        overtimeMinutes,
+        earnedBasic,
+        overtimePay,
+        bonusAllowance: 0,
+        lateFineDeduction,
+        advanceLoanDeduction: 0,
+        pfDeduction,
+        esicDeduction,
+        professionalTax,
+        tdsDeduction,
+        grossEarnings,
+        totalDeductions,
+        netPayable: Math.max(0, grossEarnings - totalDeductions),
+      };
+    });
   return {
-    id: `pay-${tenant.id}-${month}`, month, academicYear, status, generatedBy, generatedAt: new Date().toISOString(),
+    id: `pay-${tenant.id}-${month}`,
+    month,
+    academicYear,
+    status,
+    generatedBy,
+    generatedAt: new Date().toISOString(),
     totalGross: items.reduce((s, i) => s + i.grossEarnings, 0),
     totalDeductions: items.reduce((s, i) => s + i.totalDeductions, 0),
     totalNetPayable: items.reduce((s, i) => s + i.netPayable, 0),
@@ -440,8 +563,27 @@ export async function handleLocalFallbackApi<T>(
   if (path === '/api/auth/staff-login' && method === 'POST') {
     const employeeId = String(body.employeeId || '').trim().toUpperCase();
     const credential = String(body.credential || '').trim();
-    const emp = state.employees.find((e) => e.employeeId.toUpperCase() === employeeId && e.status === 'Active');
-    if (!emp || (emp.phone !== credential && emp.portalPin !== credential)) {
+    const hostParam = typeof window !== 'undefined' ? window.location.host : '';
+    const hostTenant = hostParam ? getTenantByHost(state, hostParam) : undefined;
+    const emp =
+      state.employees.find(
+        (e) =>
+          e.employeeId.toUpperCase() === employeeId &&
+          e.status === 'Active' &&
+          (!hostTenant || (e.tenantId || 'tenant-1') === hostTenant.id)
+      ) ||
+      state.employees.find((e) => e.employeeId.toUpperCase() === employeeId && e.status === 'Active');
+    const credDigits = credential.replace(/\D+/g, '');
+    const empDigits = (emp?.phone || '').replace(/\D+/g, '');
+    const phoneMatch = Boolean(
+      emp &&
+        (emp.phone === credential ||
+          (credDigits.length >= 7 &&
+            empDigits.length >= 7 &&
+            (empDigits === credDigits || empDigits.slice(-10) === credDigits.slice(-10))))
+    );
+    const effectivePin = emp?.portalPin || (empDigits ? empDigits.slice(-4) : '');
+    if (!emp || (!phoneMatch && (!effectivePin || effectivePin !== credential))) {
       throw new Error('Invalid Employee ID or Mobile/PIN.');
     }
     const activeTenant = getTenantById(state, emp.tenantId || 'tenant-1');
@@ -472,17 +614,15 @@ export async function handleLocalFallbackApi<T>(
   const activeTenantId = currentUser.tenantId || 'tenant-1';
   const activeTenant = getTenantById(state, activeTenantId);
 
+  if (currentUser.role !== 'vendor' && (activeTenant.licenseStatus === 'On Hold' || activeTenant.licenseStatus === 'Suspended')) {
+    throw new Error(`Organization subscription is ${activeTenant.licenseStatus}. Please contact Techno Evident Support.`);
+  }
+
   if (path === '/api/auth/me') {
-    if (currentUser.role !== 'vendor' && (activeTenant.licenseStatus === 'On Hold' || activeTenant.licenseStatus === 'Suspended')) {
-      throw new Error(`Organization subscription is ${activeTenant.licenseStatus}.`);
-    }
     return { user: currentUser, tenant: activeTenant } as T;
   }
 
   if (path === '/api/bootstrap') {
-    if (currentUser.role !== 'vendor' && (activeTenant.licenseStatus === 'On Hold' || activeTenant.licenseStatus === 'Suspended')) {
-      throw new Error(`Organization subscription is ${activeTenant.licenseStatus}. Please contact Techno Evident Support.`);
-    }
     const caps = getPlanCapabilities(activeTenant.saasPlan);
     const tShifts = state.shifts.filter((s) => (s.tenantId || 'tenant-1') === activeTenantId);
     const tEmployees = state.employees.filter((e) => (e.tenantId || 'tenant-1') === activeTenantId);
@@ -661,22 +801,52 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/tenant' && method === 'PUT') {
+    if (body.subdomain && String(body.subdomain).trim()) {
+      const nextSub = normalizeSub(String(body.subdomain));
+      if (state.tenants.some((t) => t.id !== activeTenant.id && t.subdomain.toLowerCase() === nextSub)) {
+        throw new Error('Subdomain already belongs to another organization.');
+      }
+      activeTenant.subdomain = nextSub;
+    }
+    if (body.licenseExpiry && !/^\d{4}-\d{2}-\d{2}$/.test(String(body.licenseExpiry))) {
+      throw new Error('License expiry must use YYYY-MM-DD format.');
+    }
     if (body.brand) activeTenant.brand = body.brand;
     if (body.saasPlan) activeTenant.saasPlan = body.saasPlan as SaaSPlan;
-    if (body.subdomain) activeTenant.subdomain = String(body.subdomain).trim().toLowerCase();
     if (body.licenseExpiry) activeTenant.licenseExpiry = body.licenseExpiry;
     if (body.licenseStatus) activeTenant.licenseStatus = body.licenseStatus;
-    if (body.institutionName) activeTenant.institutionName = body.institutionName;
+    if (body.institutionName) activeTenant.institutionName = String(body.institutionName).trim();
     if (body.institutionAddress !== undefined) activeTenant.institutionAddress = body.institutionAddress;
     if (body.institutionPhone !== undefined) activeTenant.institutionPhone = body.institutionPhone;
     if (body.institutionEmail !== undefined) activeTenant.institutionEmail = body.institutionEmail;
     if (Array.isArray(body.branches) && body.branches.length > 0) activeTenant.branches = body.branches;
     const nazim = state.users.find((u) => (u.tenantId || 'tenant-1') === activeTenantId && u.role === 'super_admin');
+    const nextPass = String(body.nazimNewPassword || body.nazimPassword || '').trim();
     if (nazim) {
-      if (body.nazimUsername && String(body.nazimUsername).trim()) nazim.username = String(body.nazimUsername).trim();
+      if (body.nazimUsername && String(body.nazimUsername).trim()) {
+        const nextU = String(body.nazimUsername).trim();
+        if (state.users.some((u) => u.id !== nazim.id && u.username.toLowerCase() === nextU.toLowerCase())) {
+          throw new Error('Nazim username already exists.');
+        }
+        nazim.username = nextU;
+      }
       if (body.nazimDisplayName && String(body.nazimDisplayName).trim()) nazim.displayName = String(body.nazimDisplayName).trim();
-      const nextPass = String(body.nazimNewPassword || body.nazimPassword || '').trim();
       if (nextPass.length >= 6) nazim.passwordPlain = nextPass;
+    } else if (body.nazimUsername && String(body.nazimUsername).trim() && nextPass.length >= 6) {
+      const nextU = String(body.nazimUsername).trim();
+      if (state.users.some((u) => u.username.toLowerCase() === nextU.toLowerCase())) {
+        throw new Error('Nazim username already exists.');
+      }
+      state.users.push({
+        tenantId: activeTenantId,
+        id: `usr-${Date.now()}`,
+        username: nextU,
+        displayName: String(body.nazimDisplayName || `${activeTenant.institutionName} Nazim`),
+        role: 'super_admin',
+        branch: activeTenant.branches[0] || 'Main Campus',
+        active: true,
+        passwordPlain: nextPass,
+      });
     }
     saveState(state);
     return { tenant: activeTenant, capabilities: getPlanCapabilities(activeTenant.saasPlan) } as T;
@@ -685,6 +855,8 @@ export async function handleLocalFallbackApi<T>(
   if (path === '/api/settings' && method === 'PUT') {
     Object.assign(activeTenant, {
       ...body,
+      geofence: body.geofence ? { ...activeTenant.geofence, ...body.geofence } : activeTenant.geofence,
+      payrollRules: body.payrollRules ? { ...activeTenant.payrollRules, ...body.payrollRules } : activeTenant.payrollRules,
       leavePolicy: body.leavePolicy ? defaultLeavePolicy({ ...(activeTenant.leavePolicy || {}), ...body.leavePolicy }) : activeTenant.leavePolicy,
     });
     saveState(state);
@@ -692,7 +864,24 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/employees' && method === 'POST') {
-    const emp: Employee & ScopedItem = { tenantId: activeTenantId, id: `emp-${Date.now()}`, ...body, status: body.status || 'Active', joinedDate: new Date().toISOString().slice(0, 10), portalPin: body.portalPin || String(body.phone || '1234').slice(-4) };
+    const cleanId = String(body.employeeId || '').trim().toUpperCase();
+    if (!cleanId || !String(body.name || '').trim()) {
+      throw new Error('Employee ID and Name are required.');
+    }
+    if (state.employees.some((e) => (e.tenantId || 'tenant-1') === activeTenantId && e.employeeId.toUpperCase() === cleanId)) {
+      throw new Error('Employee ID already exists.');
+    }
+    const phoneDigits = String(body.phone || '').replace(/\D+/g, '');
+    const emp: Employee & ScopedItem = {
+      tenantId: activeTenantId,
+      id: `emp-${Date.now()}`,
+      ...body,
+      employeeId: cleanId,
+      name: String(body.name).trim(),
+      status: body.status || 'Active',
+      joinedDate: body.joinedDate || getLocalTodayDate(),
+      portalPin: (body.portalPin && String(body.portalPin).trim()) || (phoneDigits ? phoneDigits.slice(-4) : '1234'),
+    };
     state.employees.push(emp);
     saveState(state);
     return emp as T;
@@ -735,29 +924,77 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/employees/import-csv' && method === 'POST') {
-    const lines = String(body.csvText || '').split(/\r?\n/).filter(Boolean);
+    const cleanedCsv = String(body.csvText || '').replace(/^\uFEFF/, '');
+    const lines = cleanedCsv.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     let imported = 0;
+    let updated = 0;
     const tenantShifts = state.shifts.filter((s) => (s.tenantId || 'tenant-1') === activeTenantId);
+    const istToday = getLocalTodayDate();
     for (let i = 1; i < lines.length; i++) {
-      const c = lines[i].split(',').map((v) => unsanitizeImportedCsvCell(v));
-      if (!c[0] || !c[1]) continue;
-      state.employees.push({
+      const c = parseCsvLine(lines[i]);
+      if (c.length < 2 || !c[0] || !c[1]) continue;
+      const cleanEmpId = c[0].trim().toUpperCase();
+      const matchedShift =
+        tenantShifts.find(
+          (s) =>
+            s.code.toLowerCase() === (c[8] || '').toLowerCase() ||
+            s.name.toLowerCase().includes((c[8] || '').toLowerCase())
+        ) || tenantShifts[0];
+      const phoneDigits = (c[4] || '').replace(/\D+/g, '');
+      const existingIdx = state.employees.findIndex(
+        (e) => (e.tenantId || 'tenant-1') === activeTenantId && e.employeeId.toUpperCase() === cleanEmpId
+      );
+      const record: Employee & ScopedItem = {
         tenantId: activeTenantId,
-        id: `emp-${Date.now()}-${i}`, employeeId: c[0].toUpperCase(), name: c[1], guardianName: c[2] || '',
-        gender: c[3] === 'Female' ? 'Female' : 'Male', phone: c[4] || '', email: c[5] || '', department: c[6] || 'General',
-        designation: c[7] || 'Staff', branch: activeTenant.branches[0] || 'Main Campus', shiftId: tenantShifts[0]?.id || 'shift-morning',
-        monthlySalary: Number(c[9]) || 25000, biometricId: c[10] || '', bankName: c[11] || '', accountNo: c[12] || '',
-        ifsc: c[13] || '', pan: c[14] || '', uan: c[15] || '', academicYear: c[16] || '2026-2027', status: 'Active',
-        joinedDate: new Date().toISOString().slice(0, 10), portalPin: (c[4] || '1234').slice(-4),
-      });
-      imported++;
+        id: existingIdx >= 0 ? state.employees[existingIdx].id : `emp-${Date.now()}-${i}`,
+        employeeId: cleanEmpId,
+        name: c[1].trim(),
+        guardianName: (c[2] || '').trim(),
+        gender: c[3] === 'Female' ? 'Female' : c[3] === 'Other' ? 'Other' : 'Male',
+        phone: (c[4] || '').trim(),
+        email: (c[5] || '').trim(),
+        department: (c[6] || 'General').trim(),
+        designation: (c[7] || 'Staff').trim(),
+        branch: existingIdx >= 0 ? state.employees[existingIdx].branch : (activeTenant.branches[0] || 'Main Campus'),
+        shiftId: matchedShift?.id || 'shift-morning',
+        monthlySalary: Number(c[9]) || 25000,
+        biometricId: (c[10] || '').trim(),
+        bankName: (c[11] || '').trim(),
+        accountNo: (c[12] || '').trim(),
+        ifsc: (c[13] || '').trim().toUpperCase(),
+        pan: (c[14] || '').trim().toUpperCase(),
+        uan: (c[15] || '').trim(),
+        academicYear: (c[16] || '2026-2027').trim(),
+        status: existingIdx >= 0 ? state.employees[existingIdx].status : 'Active',
+        joinedDate: existingIdx >= 0 ? state.employees[existingIdx].joinedDate : istToday,
+        portalPin: existingIdx >= 0 ? state.employees[existingIdx].portalPin : (phoneDigits ? phoneDigits.slice(-4) : '1234'),
+      };
+      if (existingIdx >= 0) {
+        state.employees[existingIdx] = record;
+        updated++;
+      } else {
+        state.employees.push(record);
+        imported++;
+      }
     }
     saveState(state);
-    return { imported, updated: 0, employees: state.employees.filter((e) => (e.tenantId || 'tenant-1') === activeTenantId) } as T;
+    return { imported, updated, employees: state.employees.filter((e) => (e.tenantId || 'tenant-1') === activeTenantId) } as T;
   }
 
   if (path === '/api/shifts' && method === 'POST') {
-    const s: Shift & ScopedItem = { tenantId: activeTenantId, id: `shift-${Date.now()}`, ...body };
+    const s: Shift & ScopedItem = {
+      tenantId: activeTenantId,
+      id: `shift-${Date.now()}`,
+      name: String(body.name || '').trim(),
+      code: String(body.code || 'SHF-01').trim().toUpperCase(),
+      startTime: body.startTime || '09:00',
+      endTime: body.endTime || '17:00',
+      graceMinutes: Number(body.graceMinutes ?? activeTenant.payrollRules.lateGraceMinutes ?? 10),
+      breakMinutes: Number(body.breakMinutes ?? 30),
+      halfDayHours: Number(body.halfDayHours ?? 4),
+      fullDayHours: Number(body.fullDayHours ?? 8),
+      branch: body.branch || activeTenant.branches[0] || 'Main Campus',
+    };
     state.shifts.push(s);
     saveState(state);
     return s as T;
@@ -793,9 +1030,37 @@ export async function handleLocalFallbackApi<T>(
     const emp = state.employees.find((e) => e.employeeId === body.employeeId && (e.tenantId || 'tenant-1') === activeTenantId);
     if (!emp) throw new Error('Employee not found.');
     const shift = state.shifts.find((s) => s.id === emp.shiftId);
-    const m = computeMetrics(body.signIn, body.signOut, shift, shift?.breakMinutes || 0);
-    const rec: AttendanceRecord & ScopedItem = { tenantId: activeTenantId, id: `att-${Date.now()}`, employeeId: emp.employeeId, employeeName: emp.name, biometricId: emp.biometricId, branch: emp.branch, date: body.date, shiftId: emp.shiftId, signIn: body.signIn, signOut: body.signOut, breakMinutes: shift?.breakMinutes || 0, ...m, status: body.status || m.status, source: 'Manual' };
-    state.attendance.unshift(rec);
+    const isOff = body.status === 'Absent' || body.status === 'On Leave';
+    const m = computeMetrics(
+      isOff ? null : body.signIn,
+      isOff ? null : body.signOut,
+      shift,
+      shift?.breakMinutes || 0,
+      activeTenant.payrollRules.lateGraceMinutes
+    );
+    const existingIdx = state.attendance.findIndex(
+      (a) => (a.tenantId || 'tenant-1') === activeTenantId && a.employeeId === emp.employeeId && a.date === body.date
+    );
+    const rec: AttendanceRecord & ScopedItem = {
+      tenantId: activeTenantId,
+      id: existingIdx >= 0 ? state.attendance[existingIdx].id : `att-${Date.now()}`,
+      employeeId: emp.employeeId,
+      employeeName: emp.name,
+      biometricId: emp.biometricId,
+      branch: emp.branch,
+      date: body.date,
+      shiftId: emp.shiftId,
+      signIn: isOff ? null : body.signIn,
+      signOut: isOff ? null : body.signOut,
+      breakMinutes: shift?.breakMinutes || 0,
+      workingMinutes: isOff ? 0 : m.workingMinutes,
+      lateMinutes: isOff ? 0 : m.lateMinutes,
+      overtimeMinutes: isOff ? 0 : m.overtimeMinutes,
+      status: body.status || m.status,
+      source: 'Manual',
+    };
+    if (existingIdx >= 0) state.attendance[existingIdx] = rec;
+    else state.attendance.unshift(rec);
     saveState(state);
     return rec as T;
   }
@@ -803,32 +1068,134 @@ export async function handleLocalFallbackApi<T>(
   if (path === '/api/attendance/gps-checkin' && method === 'POST') {
     const emp = state.employees.find((e) => e.employeeId === currentUser.employeeId && (e.tenantId || 'tenant-1') === activeTenantId);
     if (!emp) throw new Error('Employee not found.');
-    const dist = calculateDistanceMeters(body.latitude ?? activeTenant.geofence.latitude, body.longitude ?? activeTenant.geofence.longitude, activeTenant.geofence.latitude, activeTenant.geofence.longitude);
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const nowHHMM = new Date().toTimeString().slice(0, 5);
+    const geo = activeTenant.geofence;
+    let dist = 0;
+    if (geo.enabled && (body.action === 'checkin' || body.action === 'checkout')) {
+      if (typeof body.latitude !== 'number' || typeof body.longitude !== 'number') {
+        throw new Error('GPS coordinates are required for campus geofence verification.');
+      }
+      dist = calculateDistanceMeters(body.latitude, body.longitude, geo.latitude, geo.longitude);
+      if (dist > geo.radiusMeters) {
+        throw new Error(`Outside campus geofence (${dist}m away; allowed radius is ${geo.radiusMeters}m).`);
+      }
+    }
+    const now = new Date();
+    const { date: todayStr, time: nowHHMM } = formatIstDateTime(now);
+    const shift = state.shifts.find((s) => s.id === emp.shiftId);
     let att = state.attendance.find((a) => a.employeeId === emp.employeeId && a.date === todayStr && (a.tenantId || 'tenant-1') === activeTenantId);
     if (body.action === 'checkin') {
-      att = { tenantId: activeTenantId, id: `att-${Date.now()}`, employeeId: emp.employeeId, employeeName: emp.name, biometricId: emp.biometricId, branch: emp.branch, date: todayStr, shiftId: emp.shiftId, signIn: nowHHMM, signOut: null, breakMinutes: 0, workingMinutes: 0, lateMinutes: 0, overtimeMinutes: 0, status: 'Present', source: 'GPS Mobile' };
-      state.attendance.unshift(att);
-    } else if (att && body.action === 'checkout') {
+      if (att && att.signIn) throw new Error('You have already checked in today.');
+      const m = computeMetrics(nowHHMM, null, shift, 0, activeTenant.payrollRules.lateGraceMinutes);
+      att = {
+        tenantId: activeTenantId,
+        id: att ? att.id : `att-${Date.now()}`,
+        employeeId: emp.employeeId,
+        employeeName: emp.name,
+        biometricId: emp.biometricId,
+        branch: emp.branch,
+        date: todayStr,
+        shiftId: emp.shiftId,
+        signIn: nowHHMM,
+        signOut: null,
+        breakMinutes: 0,
+        breakActiveSince: null,
+        workingMinutes: 0,
+        lateMinutes: m.lateMinutes,
+        overtimeMinutes: 0,
+        status: m.status,
+        source: 'GPS Mobile',
+        gpsCoordinates: { lat: body.latitude ?? geo.latitude, lng: body.longitude ?? geo.longitude, distanceMeters: dist },
+        rawPunches: [nowHHMM],
+      };
+      const idx = state.attendance.findIndex((a) => a.id === att!.id);
+      if (idx >= 0) state.attendance[idx] = att;
+      else state.attendance.unshift(att);
+    } else if (body.action === 'break_start') {
+      if (!att || !att.signIn) throw new Error('Check in first before starting break.');
+      if (att.breakActiveSince) throw new Error('Break is already active.');
+      att.breakActiveSince = now.toISOString();
+    } else if (body.action === 'break_end') {
+      if (!att || !att.breakActiveSince) throw new Error('No active break found.');
+      const diffMins = Math.max(1, Math.round((now.getTime() - new Date(att.breakActiveSince).getTime()) / 60000));
+      att.breakMinutes = (att.breakMinutes || 0) + diffMins;
+      att.breakActiveSince = null;
+    } else if (body.action === 'checkout') {
+      if (!att || !att.signIn) throw new Error('Check in first before checking out.');
+      if (att.breakActiveSince) {
+        const diffMins = Math.max(1, Math.round((now.getTime() - new Date(att.breakActiveSince).getTime()) / 60000));
+        att.breakMinutes = (att.breakMinutes || 0) + diffMins;
+        att.breakActiveSince = null;
+      }
       att.signOut = nowHHMM;
+      const m = computeMetrics(att.signIn, att.signOut, shift, att.breakMinutes, activeTenant.payrollRules.lateGraceMinutes);
+      att.workingMinutes = m.workingMinutes;
+      att.lateMinutes = m.lateMinutes;
+      att.overtimeMinutes = m.overtimeMinutes;
+      att.status = m.status;
+      att.rawPunches = [...(att.rawPunches || [att.signIn]), nowHHMM];
     }
     saveState(state);
     return { attendance: att, distanceMeters: dist } as T;
   }
 
   if (path === '/api/biometric_push.php' && method === 'POST') {
-    const emp = state.employees.find((e) => e.biometricId === String(body.biometricId) && (e.tenantId || 'tenant-1') === activeTenantId);
-    if (!emp) throw new Error('Biometric ID not mapped.');
-    const ts = new Date(body.timestamp || Date.now());
-    const dateStr = ts.toISOString().slice(0, 10);
-    const timeStr = `${String(ts.getHours()).padStart(2, '0')}:${String(ts.getMinutes()).padStart(2, '0')}`;
+    const dev = state.devices.find(
+      (d) =>
+        (body.serialNumber && d.serialNumber === String(body.serialNumber).toUpperCase()) ||
+        (body.pushToken && d.pushToken === body.pushToken)
+    );
+    const targetTenantId = dev?.tenantId || activeTenantId;
+    const targetTenant = getTenantById(state, targetTenantId);
+    if (targetTenant.licenseStatus === 'On Hold' || targetTenant.licenseStatus === 'Suspended') {
+      throw new Error(`Subscription ${targetTenant.licenseStatus}: Biometric sync paused.`);
+    }
+    const cleanBioId = String(body.biometricId || '').trim();
+    const emp = state.employees.find(
+      (e) => e.biometricId === cleanBioId && e.status === 'Active' && (e.tenantId || 'tenant-1') === targetTenantId
+    );
+    if (!emp) throw new Error(`No active employee mapped to Biometric ID "${cleanBioId}".`);
+    const { date: dateStr, time: timeStr } = formatIstDateTime(body.timestamp);
     const shift = state.shifts.find((s) => s.id === emp.shiftId);
-    const m = computeMetrics(timeStr, null, shift, 0);
-    const rec: AttendanceRecord & ScopedItem = { tenantId: activeTenantId, id: `att-${Date.now()}`, employeeId: emp.employeeId, employeeName: emp.name, biometricId: emp.biometricId, branch: emp.branch, date: dateStr, shiftId: emp.shiftId, signIn: timeStr, signOut: null, breakMinutes: 0, ...m, source: 'Biometric Cloud', deviceSerial: body.serialNumber };
-    state.attendance.unshift(rec);
+    const existingIdx = state.attendance.findIndex(
+      (a) => (a.tenantId || 'tenant-1') === targetTenantId && a.employeeId === emp.employeeId && a.date === dateStr
+    );
+    let rec: AttendanceRecord & ScopedItem;
+    if (existingIdx >= 0) {
+      const existing = state.attendance[existingIdx];
+      const punches = [...new Set([...(existing.rawPunches || []), ...(existing.signIn ? [existing.signIn] : []), timeStr])].sort();
+      const signIn = punches[0];
+      const signOut = punches.length > 1 ? punches[punches.length - 1] : null;
+      const m = computeMetrics(signIn, signOut, shift, existing.breakMinutes || 0, targetTenant.payrollRules.lateGraceMinutes);
+      rec = { ...existing, signIn, signOut, ...m, source: 'Biometric Cloud', deviceSerial: dev?.serialNumber || body.serialNumber, rawPunches: punches };
+      state.attendance[existingIdx] = rec;
+    } else {
+      const m = computeMetrics(timeStr, null, shift, shift?.breakMinutes || 0, targetTenant.payrollRules.lateGraceMinutes);
+      rec = {
+        tenantId: targetTenantId,
+        id: `att-${Date.now()}`,
+        employeeId: emp.employeeId,
+        employeeName: emp.name,
+        biometricId: emp.biometricId,
+        branch: emp.branch,
+        date: dateStr,
+        shiftId: emp.shiftId,
+        signIn: timeStr,
+        signOut: null,
+        breakMinutes: shift?.breakMinutes || 0,
+        ...m,
+        source: 'Biometric Cloud',
+        deviceSerial: dev?.serialNumber || body.serialNumber,
+        rawPunches: [timeStr],
+      };
+      state.attendance.unshift(rec);
+    }
+    if (dev) {
+      dev.lastSyncAt = new Date().toISOString();
+      dev.status = 'Online';
+      dev.totalPunchesSynced += 1;
+    }
     saveState(state);
-    return { ok: true, attendance: rec } as T;
+    return { ok: true, device: dev, attendance: rec } as T;
   }
 
   if (path === '/api/payroll/generate' && method === 'POST') {
@@ -862,12 +1229,17 @@ export async function handleLocalFallbackApi<T>(
     const empId = currentUser.portal === 'login' ? currentUser.employeeId : body.employeeId;
     const emp = state.employees.find((e) => e.employeeId === empId && (e.tenantId || 'tenant-1') === activeTenantId);
     if (!emp) throw new Error('Employee not found.');
-    const fromD = new Date(body.fromDate);
-    const toD = new Date(body.toDate);
+    if (!body.fromDate || !body.toDate) throw new Error('From date and To date are required.');
+    if (body.toDate < body.fromDate) throw new Error('To date cannot be earlier than From date.');
+    const fromD = new Date(`${body.fromDate}T00:00:00Z`);
+    const toD = new Date(`${body.toDate}T00:00:00Z`);
     const days = !isNaN(fromD.getTime()) && !isNaN(toD.getTime()) ? Math.max(1, Math.round((toD.getTime() - fromD.getTime()) / 86400000) + 1) : 1;
     const initialStatus = currentUser.portal === 'user' && body.status === 'Approved' ? 'Approved' : 'Pending';
     const lv: LeaveRequest & ScopedItem = { tenantId: activeTenantId, id: `lv-${Date.now()}`, employeeId: emp.employeeId, employeeName: emp.name, department: emp.department, leaveType: body.leaveType || 'Casual', fromDate: body.fromDate, toDate: body.toDate, days, reason: body.reason || '', status: initialStatus, appliedAt: new Date().toISOString() };
     state.leaves.unshift(lv);
+    if (initialStatus === 'Approved') {
+      syncLocalApprovedLeaveToAttendance(state, activeTenantId, emp, lv.fromDate, lv.toDate);
+    }
     saveState(state);
     return lv as T;
   }
@@ -875,7 +1247,12 @@ export async function handleLocalFallbackApi<T>(
   if (path.startsWith('/api/leaves/') && method === 'PUT') {
     const id = path.split('/').pop();
     const lv = state.leaves.find((l) => l.id === id && (l.tenantId || 'tenant-1') === activeTenantId);
-    if (lv) lv.status = body.status;
+    if (!lv) throw new Error('Leave request not found.');
+    lv.status = body.status;
+    if (body.status === 'Approved') {
+      const emp = state.employees.find((e) => e.employeeId === lv.employeeId && (e.tenantId || 'tenant-1') === activeTenantId);
+      if (emp) syncLocalApprovedLeaveToAttendance(state, activeTenantId, emp, lv.fromDate, lv.toDate);
+    }
     saveState(state);
     return lv as T;
   }
@@ -889,7 +1266,7 @@ export async function handleLocalFallbackApi<T>(
 
   if (path === '/api/work-reports' && method === 'POST') {
     const emp = state.employees.find((e) => e.employeeId === currentUser.employeeId && (e.tenantId || 'tenant-1') === activeTenantId);
-    const wr: WorkReport & ScopedItem = { tenantId: activeTenantId, id: `wr-${Date.now()}`, employeeId: currentUser.employeeId || '', employeeName: emp?.name || currentUser.displayName, department: emp?.department || '', date: body.date, summary: body.summary, tasksCompleted: body.tasksCompleted, hoursSpent: Number(body.hoursSpent || 7), submittedAt: new Date().toISOString() };
+    const wr: WorkReport & ScopedItem = { tenantId: activeTenantId, id: `wr-${Date.now()}`, employeeId: currentUser.employeeId || '', employeeName: emp?.name || currentUser.displayName, department: emp?.department || '', date: body.date || getLocalTodayDate(), summary: body.summary, tasksCompleted: body.tasksCompleted, hoursSpent: Number(body.hoursSpent || 7), submittedAt: new Date().toISOString() };
     state.workReports.unshift(wr);
     saveState(state);
     return wr as T;
@@ -899,7 +1276,7 @@ export async function handleLocalFallbackApi<T>(
     const att = state.attendance.find((a) => a.id === body.attendanceId && (a.tenantId || 'tenant-1') === activeTenantId);
     if (!att) throw new Error('Attendance record not found.');
     const shift = state.shifts.find((s) => s.id === att.shiftId);
-    const m = computeMetrics(body.newSignIn, body.newSignOut, shift, att.breakMinutes);
+    const m = computeMetrics(body.newSignIn, body.newSignOut, shift, att.breakMinutes, activeTenant.payrollRules.lateGraceMinutes);
     state.corrections.unshift({
       tenantId: activeTenantId,
       id: `cor-${Date.now()}`, attendanceId: att.id, employeeId: att.employeeId, employeeName: att.employeeName,
@@ -963,40 +1340,76 @@ export async function handleLocalFallbackApi<T>(
   if (path === '/api/biometric/import' && method === 'POST') {
     const lines = String(body.rawLogText || '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
     let matchedRecords = 0;
+    let totalPunchesParsed = 0;
+    const unmatchedIds: string[] = [];
     const grouped = new Map<string, string[]>();
     for (const line of lines) {
-      const parts = line.includes(',') ? line.split(',') : line.split(/[\t\s]+/);
+      if (/^(biometric|emp|user|id|pin|enroll)/i.test(line) && /(date|time|punch)/i.test(line)) continue;
+      const parts = line.includes(',') ? parseCsvLine(line) : line.split(/[\t;]+|\s+/);
       if (parts.length < 2) continue;
-      const bioId = parts[0].trim();
+      const bioId = parts[0].trim().replace(/^0+/, '') || parts[0].trim();
       const rest = parts.slice(1).join(' ');
       const dm = rest.match(/(\d{4}-\d{2}-\d{2})/);
       const tm = rest.match(/(\d{1,2}:\d{2})/);
       if (bioId && dm && tm) {
+        totalPunchesParsed++;
         const key = `${bioId}::${dm[1]}`;
         const list = grouped.get(key) || [];
-        list.push(tm[1].padStart(5, '0'));
+        const [hh, mm] = tm[1].split(':');
+        list.push(`${hh.padStart(2, '0')}:${mm}`);
         grouped.set(key, list);
       }
     }
     for (const [key, times] of grouped.entries()) {
       const [bioId, date] = key.split('::');
-      const emp = state.employees.find((e) => e.biometricId === bioId && (e.tenantId || 'tenant-1') === activeTenantId);
-      if (!emp) continue;
+      const emp = state.employees.find(
+        (e) =>
+          (e.tenantId || 'tenant-1') === activeTenantId &&
+          (e.biometricId === bioId || e.employeeId.toUpperCase() === bioId.toUpperCase())
+      );
+      if (!emp) {
+        if (!unmatchedIds.includes(bioId)) unmatchedIds.push(bioId);
+        continue;
+      }
       const sorted = [...new Set(times)].sort();
       const signIn = sorted[0];
       const signOut = sorted.length > 1 ? sorted[sorted.length - 1] : null;
       const shift = state.shifts.find((s) => s.id === emp.shiftId);
-      const m = computeMetrics(signIn, signOut, shift, shift?.breakMinutes || 0);
-      state.attendance.unshift({
+      const m = computeMetrics(signIn, signOut, shift, shift?.breakMinutes || 0, activeTenant.payrollRules.lateGraceMinutes);
+      const existingIdx = state.attendance.findIndex(
+        (a) => (a.tenantId || 'tenant-1') === activeTenantId && a.employeeId === emp.employeeId && a.date === date
+      );
+      const rec: AttendanceRecord & ScopedItem = {
         tenantId: activeTenantId,
-        id: `att-${Date.now()}-${matchedRecords}`, employeeId: emp.employeeId, employeeName: emp.name,
-        biometricId: emp.biometricId, branch: emp.branch, date, shiftId: emp.shiftId, signIn, signOut,
-        breakMinutes: shift?.breakMinutes || 0, ...m, source: 'Biometric USB', deviceSerial: body.deviceSerial || 'USB-IMPORT',
-      });
+        id: existingIdx >= 0 ? state.attendance[existingIdx].id : `att-${Date.now()}-${matchedRecords}`,
+        employeeId: emp.employeeId,
+        employeeName: emp.name,
+        biometricId: emp.biometricId,
+        branch: emp.branch,
+        date,
+        shiftId: emp.shiftId,
+        signIn,
+        signOut,
+        breakMinutes: shift?.breakMinutes || 0,
+        ...m,
+        source: 'Biometric USB',
+        deviceSerial: body.deviceSerial || 'USB-IMPORT',
+        rawPunches: sorted,
+      };
+      if (existingIdx >= 0) state.attendance[existingIdx] = rec;
+      else state.attendance.unshift(rec);
       matchedRecords++;
     }
+    if (body.deviceSerial) {
+      const dev = state.devices.find((d) => (d.tenantId || 'tenant-1') === activeTenantId && d.serialNumber === body.deviceSerial);
+      if (dev) {
+        dev.lastSyncAt = new Date().toISOString();
+        dev.totalPunchesSynced += totalPunchesParsed;
+        dev.status = 'Online';
+      }
+    }
     saveState(state);
-    return { totalPunchesParsed: lines.length, matchedRecords, unmatchedIds: [], attendance: state.attendance.filter((a) => (a.tenantId || 'tenant-1') === activeTenantId) } as T;
+    return { totalPunchesParsed, matchedRecords, unmatchedIds, attendance: state.attendance.filter((a) => (a.tenantId || 'tenant-1') === activeTenantId) } as T;
   }
 
   if (path === '/api/staff-accounts' && method === 'POST') {

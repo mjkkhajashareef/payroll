@@ -17,6 +17,7 @@ import type {
   WorkReport,
 } from '../types/erp';
 import { getPlanCapabilities } from '../utils/planMatrix';
+import { calculateMonthLeaveBreakdown } from '../utils/security';
 import { hashSecret } from './security';
 
 export interface UserCredentialRecord {
@@ -762,27 +763,37 @@ export function buildPayrollRunObject(
       const monthAtt = attendance.filter(
         (a) => a.employeeId === emp.employeeId && a.date.startsWith(month)
       );
-      const monthApprovedLeaves = leaves
-        .filter(
-          (l) =>
-            l.employeeId === emp.employeeId &&
-            l.status === 'Approved' &&
-            (l.fromDate.startsWith(month) || l.toDate.startsWith(month))
-        )
-        .reduce((acc, l) => acc + l.days, 0);
+      const empLeaves = leaves.filter(
+        (l) => l.employeeId === emp.employeeId && l.status === 'Approved'
+      );
+      const { paidLeaveDays, unpaidLeaveDays } = calculateMonthLeaveBreakdown(empLeaves, monthAtt, month);
 
       const recordedPresent = monthAtt.filter(
         (a) => a.status === 'Present' || a.status === 'Late'
       ).length;
       const recordedHalf = monthAtt.filter((a) => a.status === 'Half Day').length * 0.5;
-      const presentDays =
-        monthAtt.length > 0
-          ? Math.min(workingDays, Math.max(recordedPresent + recordedHalf, workingDays - 2))
-          : Math.max(0, workingDays - monthApprovedLeaves);
+      const markedWorkOrAbsentLogs = monthAtt.filter(
+        (a) => a.status === 'Present' || a.status === 'Late' || a.status === 'Half Day' || a.status === 'Absent'
+      ).length;
 
-      const leaveDays = monthApprovedLeaves;
-      const absentDays = Math.max(0, workingDays - presentDays - leaveDays);
-      const lateMinutes = monthAtt.reduce((sum, a) => sum + (a.lateMinutes || 0), 0);
+      let presentDays: number;
+      let leaveDays: number;
+      let absentDays: number;
+      if (markedWorkOrAbsentLogs > 0) {
+        presentDays = Math.min(workingDays, recordedPresent + recordedHalf);
+        leaveDays = Math.min(Math.max(0, workingDays - presentDays), paidLeaveDays);
+        absentDays = Math.max(0, workingDays - presentDays - leaveDays);
+      } else {
+        leaveDays = Math.min(workingDays, paidLeaveDays);
+        absentDays = Math.min(Math.max(0, workingDays - leaveDays), unpaidLeaveDays);
+        presentDays = Math.max(0, workingDays - leaveDays - absentDays);
+      }
+
+      const tenantGrace = rules.lateGraceMinutes ?? 10;
+      const lateMinutes = monthAtt.reduce(
+        (sum, a) => sum + ((a.lateMinutes || 0) > tenantGrace ? a.lateMinutes || 0 : 0),
+        0
+      );
       const overtimeMinutes = monthAtt.reduce((sum, a) => sum + (a.overtimeMinutes || 0), 0);
 
       const dailyRate = emp.monthlySalary / workingDays;
@@ -999,7 +1010,8 @@ export function computeAttendanceMetrics(
   signIn: string | null,
   signOut: string | null,
   shift: Shift | undefined,
-  breakMinutes = 0
+  breakMinutes = 0,
+  tenantGrace?: number
 ): {
   workingMinutes: number;
   lateMinutes: number;
@@ -1011,7 +1023,8 @@ export function computeAttendanceMetrics(
   }
   const startMins = timeToMinutes(shift?.startTime || '09:00');
   const endMins = timeToMinutes(shift?.endTime || '17:00');
-  const grace = shift?.graceMinutes ?? 10;
+  const shiftGrace = shift?.graceMinutes ?? tenantGrace ?? 10;
+  const grace = tenantGrace !== undefined ? Math.max(shiftGrace, tenantGrace) : shiftGrace;
 
   const inMins = timeToMinutes(signIn);
   const lateMinutes = inMins > startMins + grace ? inMins - startMins : 0;

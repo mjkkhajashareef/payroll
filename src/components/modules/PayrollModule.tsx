@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calculator,
   CheckCircle2,
@@ -46,18 +46,29 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
   }, []);
 
+  const [syncedTenantId, setSyncedTenantId] = useState(tenant.id);
   const [selectedMonth, setSelectedMonth] = useState(
     payrollRuns[0]?.month || defaultMonth
   );
   const [academicYear, setAcademicYear] = useState('2026-2027');
   const [loading, setLoading] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [editingItem, setEditingItem] = useState<{
     employeeId: string;
     bonusAllowance: number;
     advanceLoanDeduction: number;
   } | null>(null);
   const [previewItem, setPreviewItem] = useState<PayrollLineItem | null>(null);
+
+  useEffect(() => {
+    if (syncedTenantId !== tenant.id) {
+      setSyncedTenantId(tenant.id);
+      setSelectedMonth(payrollRuns[0]?.month || defaultMonth);
+      setEditingItem(null);
+      setPreviewItem(null);
+      setNotice(null);
+    }
+  }, [tenant.id, syncedTenantId, payrollRuns, defaultMonth]);
 
   const activeRun = payrollRuns.find((r) => r.month === selectedMonth);
   const canReopen = userRole === 'vendor' || userRole === 'super_admin';
@@ -70,20 +81,23 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
         method: 'POST',
         body: JSON.stringify({ month: selectedMonth, academicYear }),
       });
-      setNotice(
-        tx(
+      setNotice({
+        type: 'success',
+        text: tx(
           lang,
           `Payroll calculated cleanly for ${selectedMonth}.`,
           `${selectedMonth} کا پے رول کامیابی سے تیار کر دیا گیا ہے۔`
-        )
-      );
+        ),
+      });
       await onRefresh();
     } catch (err) {
-      setNotice(
-        err instanceof Error
-          ? err.message
-          : tx(lang, 'Could not calculate payroll.', 'پے رول تیار نہیں ہو سکا۔')
-      );
+      setNotice({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : tx(lang, 'Could not calculate payroll.', 'پے رول تیار نہیں ہو سکا۔'),
+      });
     } finally {
       setLoading(false);
     }
@@ -98,20 +112,23 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
         method: 'PUT',
         body: JSON.stringify({ status }),
       });
-      setNotice(
-        tx(
+      setNotice({
+        type: 'success',
+        text: tx(
           lang,
           `Payroll run ${activeRun.month} marked as ${status}.`,
           `پے رول ${activeRun.month} کی کیفیت "${translateStatus(status, lang)}" کر دی گئی ہے۔`
-        )
-      );
+        ),
+      });
       await onRefresh();
     } catch (err) {
-      setNotice(
-        err instanceof Error
-          ? err.message
-          : tx(lang, 'Status update failed.', 'کیفیت تبدیل نہیں ہو سکی۔')
-      );
+      setNotice({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : tx(lang, 'Status update failed.', 'کیفیت تبدیل نہیں ہو سکی۔'),
+      });
     } finally {
       setLoading(false);
     }
@@ -119,12 +136,24 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
 
   const handleSaveAdjustment = async () => {
     if (!activeRun || !editingItem) return;
-    await apiRequest(`/api/payroll/${activeRun.id}/item`, {
-      method: 'PUT',
-      body: JSON.stringify(editingItem),
-    });
-    setEditingItem(null);
-    await onRefresh();
+    setNotice(null);
+    try {
+      await apiRequest(`/api/payroll/${activeRun.id}/item`, {
+        method: 'PUT',
+        body: JSON.stringify(editingItem),
+      });
+      setEditingItem(null);
+      setNotice({
+        type: 'success',
+        text: tx(lang, 'Salary adjustment saved.', 'تنخواہ میں ترمیم محفوظ کر دی گئی۔'),
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Could not save adjustment.', 'ترمیم محفوظ نہیں ہو سکی۔'),
+      });
+    }
   };
 
   const handleDownloadBankSheet = () => {
@@ -193,8 +222,8 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
             {capabilities.indianStatutoryPayroll
               ? tx(
                   lang,
-                  'Indian Statutory Rules Active: PF 12% · ESIC 0.75% · Professional Tax · TDS · Bank Transfer Sheet',
-                  'قانونی قواعد فعال ہیں: PF 12% · ESIC 0.75% · پروفیشنل ٹیکس · TDS · بینک ٹرانسفر شیٹ'
+                  `Indian Statutory Rules Active: PF ${tenant.payrollRules.pfEmployeePercent}% · ESIC ${tenant.payrollRules.esicPercent}% · Professional Tax · TDS · Bank Transfer Sheet`,
+                  `قانونی قواعد فعال ہیں: PF ${tenant.payrollRules.pfEmployeePercent}% · ESIC ${tenant.payrollRules.esicPercent}% · پروفیشنل ٹیکس · TDS · بینک ٹرانسفر شیٹ`
                 )
               : tx(
                   lang,
@@ -236,8 +265,14 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
       </div>
 
       {notice && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
-          {notice}
+        <div
+          className={`rounded-lg border px-4 py-3 text-sm font-medium ${
+            notice.type === 'error'
+              ? 'border-red-200 bg-red-50 text-red-700'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          }`}
+        >
+          {notice.text}
         </div>
       )}
 
@@ -366,8 +401,8 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
                   <th className="px-4 py-3 font-semibold text-end">{tx(lang, 'Late Fine / Adv', 'جرمانہ / ایڈوانس')}</th>
                   {capabilities.indianStatutoryPayroll && (
                     <>
-                      <th className="px-4 py-3 font-semibold text-end">PF 12%</th>
-                      <th className="px-4 py-3 font-semibold text-end">ESIC 0.75%</th>
+                      <th className="px-4 py-3 font-semibold text-end">PF {tenant.payrollRules.pfEmployeePercent}%</th>
+                      <th className="px-4 py-3 font-semibold text-end">ESIC {tenant.payrollRules.esicPercent}%</th>
                       <th className="px-4 py-3 font-semibold text-end">PT + TDS</th>
                     </>
                   )}

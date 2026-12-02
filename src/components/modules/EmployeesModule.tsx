@@ -4,7 +4,7 @@ import { translateGender, translateStatus, tx, type Language } from '../../i18n/
 import type { Employee, Shift, TenantConfig } from '../../types/erp';
 import type { PlanCapabilities } from '../../utils/planMatrix';
 import { apiRequest } from '../../utils/api';
-import { formatCurrencyINR, sanitizeCsvCell } from '../../utils/security';
+import { formatCurrencyINR, getLocalTodayDate, sanitizeCsvCell } from '../../utils/security';
 
 interface EmployeesModuleProps {
   tenant: TenantConfig;
@@ -47,7 +47,8 @@ export const EmployeesModule: React.FC<EmployeesModuleProps> = ({
   const [branchFilter, setBranchFilter] = useState('All');
   const [showModal, setShowModal] = useState(false);
   const [editingEmployee, setEditingEmployee] = useState<Employee | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   const emptyForm = () => ({
     employeeId: `EMP-${1001 + employees.length}`,
@@ -89,12 +90,14 @@ export const EmployeesModule: React.FC<EmployeesModuleProps> = ({
   }, [employees, search, branchFilter]);
 
   const openAddModal = () => {
+    setModalError(null);
     setEditingEmployee(null);
     setForm(emptyForm());
     setShowModal(true);
   };
 
   const openEditModal = (emp: Employee) => {
+    setModalError(null);
     setEditingEmployee(emp);
     setForm({
       employeeId: emp.employeeId,
@@ -124,44 +127,55 @@ export const EmployeesModule: React.FC<EmployeesModuleProps> = ({
   const handleSaveEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
     setNotice(null);
+    setModalError(null);
     try {
       if (editingEmployee) {
         await apiRequest(`/api/employees/${editingEmployee.id}`, {
           method: 'PUT',
           body: JSON.stringify(form),
         });
-        setNotice(
-          tx(
+        setNotice({
+          type: 'success',
+          text: tx(
             lang,
             `Updated employee ${form.employeeId} (${form.name}).`,
             `ملازم ${form.employeeId} (${form.name}) کی تفصیلات اپ ڈیٹ ہو گئیں۔`
-          )
-        );
+          ),
+        });
       } else {
         await apiRequest('/api/employees', {
           method: 'POST',
           body: JSON.stringify(form),
         });
-        setNotice(
-          tx(
+        setNotice({
+          type: 'success',
+          text: tx(
             lang,
             `Added employee ${form.employeeId} (${form.name}).`,
             `نیا ملازم ${form.employeeId} (${form.name}) شامل کر دیا گیا۔`
-          )
-        );
+          ),
+        });
       }
       setShowModal(false);
       setEditingEmployee(null);
       await onRefresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : tx(lang, 'Failed to save employee.', 'ملازم محفوظ نہیں ہو سکا۔'));
+      setModalError(err instanceof Error ? err.message : tx(lang, 'Failed to save employee.', 'ملازم محفوظ نہیں ہو سکا۔'));
     }
   };
 
   const handleDelete = async (id: string) => {
-    await apiRequest(`/api/employees/${id}`, { method: 'DELETE' });
-    setNotice(tx(lang, 'Employee deleted.', 'ملازم کا ریکارڈ حذف کر دیا گیا۔'));
-    await onRefresh();
+    setNotice(null);
+    try {
+      await apiRequest(`/api/employees/${id}`, { method: 'DELETE' });
+      setNotice({ type: 'success', text: tx(lang, 'Employee deleted.', 'ملازم کا ریکارڈ حذف کر دیا گیا۔') });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Could not delete employee.', 'ملازم حذف نہیں ہو سکا۔'),
+      });
+    }
   };
 
   const handleDownloadSampleCsv = () => {
@@ -224,13 +238,14 @@ export const EmployeesModule: React.FC<EmployeesModuleProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `TaleemPro_Employees_Export_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `TaleemPro_Employees_Export_${getLocalTodayDate()}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
   const handleImportCsvFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     const reader = new FileReader();
     reader.onload = async () => {
@@ -243,16 +258,20 @@ export const EmployeesModule: React.FC<EmployeesModuleProps> = ({
             body: JSON.stringify({ csvText: reader.result }),
           }
         );
-        setNotice(
-          tx(
+        setNotice({
+          type: 'success',
+          text: tx(
             lang,
             `TaleemPro CSV Import complete: ${res.imported} added, ${res.updated} updated.`,
             `سی ایس وی درآمد مکمل: ${res.imported} نئے شامل، ${res.updated} اپ ڈیٹ ہوئے۔`
-          )
-        );
+          ),
+        });
         await onRefresh();
       } catch (err) {
-        setNotice(err instanceof Error ? err.message : tx(lang, 'CSV import failed.', 'سی ایس وی درآمد ناکام رہی۔'));
+        setNotice({
+          type: 'error',
+          text: err instanceof Error ? err.message : tx(lang, 'CSV import failed.', 'سی ایس وی درآمد ناکام رہی۔'),
+        });
       }
     };
     reader.readAsText(file);
@@ -313,8 +332,14 @@ export const EmployeesModule: React.FC<EmployeesModuleProps> = ({
       </div>
 
       {notice && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
-          {notice}
+        <div
+          className={`rounded-lg border px-4 py-3 text-sm font-medium ${
+            notice.type === 'error'
+              ? 'border-red-200 bg-red-50 text-red-800'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          }`}
+        >
+          {notice.text}
         </div>
       )}
 
@@ -390,7 +415,9 @@ export const EmployeesModule: React.FC<EmployeesModuleProps> = ({
                 </td>
                 <td className="px-4 py-3 font-mono text-[11px]">
                   <div>{emp.phone}</div>
-                  <div className="text-slate-500">PIN: {emp.portalPin || '1234'}</div>
+                  <div className="text-slate-500">
+                    PIN: {emp.portalPin || emp.phone?.replace(/\D/g, '').slice(-4) || '1234'}
+                  </div>
                 </td>
                 <td className="px-4 py-3 font-mono text-[11px] text-slate-600">
                   <div>{emp.bankName || '--'} · {emp.accountNo || '--'}</div>
@@ -445,6 +472,11 @@ export const EmployeesModule: React.FC<EmployeesModuleProps> = ({
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {modalError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                {modalError}
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
               <div>
                 <label className="block font-semibold mb-1">{tx(lang, 'Employee ID', 'ملازم آئی ڈی')}</label>
@@ -484,6 +516,7 @@ export const EmployeesModule: React.FC<EmployeesModuleProps> = ({
                 >
                   <option value="Male">{translateGender('Male', lang)}</option>
                   <option value="Female">{translateGender('Female', lang)}</option>
+                  <option value="Other">{translateGender('Other', lang)}</option>
                 </select>
               </div>
               <div>

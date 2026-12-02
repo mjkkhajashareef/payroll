@@ -31,7 +31,7 @@ import type {
 } from '../types/erp';
 import type { PlanCapabilities } from '../utils/planMatrix';
 import { apiRequest } from '../utils/api';
-import { calculateDistanceMeters, formatCurrencyINR, formatMinutesAsHours } from '../utils/security';
+import { calculateDistanceMeters, formatCurrencyINR, formatMinutesAsHours, getLocalTodayDate } from '../utils/security';
 import { BrandMark } from './BrandMark';
 import { MandatoryFooter } from './MandatoryFooter';
 import { PayslipModal } from './PayslipModal';
@@ -66,7 +66,7 @@ export const StaffSelfService: React.FC<StaffSelfServiceProps> = ({
   onRefresh,
 }) => {
   const t = TRANSLATIONS[lang];
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = getLocalTodayDate();
   const todayAtt = attendance.find((a) => a.date === todayStr);
 
   const [tab, setTab] = useState<'desk' | 'attendance' | 'leaves' | 'reports' | 'payslips'>('desk');
@@ -122,8 +122,12 @@ export const StaffSelfService: React.FC<StaffSelfServiceProps> = ({
       setBreakElapsedSec(0);
       return;
     }
-    const startMs = new Date(todayAtt.breakActiveSince).getTime();
-    const tick = () => setBreakElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    const raw = todayAtt.breakActiveSince.trim();
+    const normalized = raw.includes('T')
+      ? (/([Zz]|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw}Z`)
+      : `${raw.replace(' ', 'T')}Z`;
+    const startMs = new Date(normalized).getTime();
+    const tick = () => setBreakElapsedSec(Number.isNaN(startMs) ? 0 : Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
     tick();
     const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
@@ -176,6 +180,17 @@ export const StaffSelfService: React.FC<StaffSelfServiceProps> = ({
   const handleLeaveSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setNotice(null);
+    if (toDate < fromDate) {
+      setNotice({
+        type: 'err',
+        text: tx(
+          lang,
+          'To Date cannot be earlier than From Date.',
+          'آخری تاریخ ابتدائی تاریخ سے پہلے نہیں ہو سکتی۔'
+        ),
+      });
+      return;
+    }
     try {
       await apiRequest('/api/leaves', {
         method: 'POST',
