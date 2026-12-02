@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
+import { tx, type Language } from '../i18n/translations';
 import type { BrandKey } from '../types/erp';
 
 interface BrandMarkProps {
   brand: BrandKey;
   compact?: boolean;
+  lang?: Language;
 }
 
 export const TechnoEvidentLogo: React.FC<{ className?: string }> = ({ className = 'h-12 w-auto' }) => {
@@ -90,11 +92,11 @@ export const WhiteLabelBrandLogo: React.FC<{
   );
 };
 
-export const BrandMark: React.FC<BrandMarkProps> = ({ brand, compact = false }) => {
+export const BrandMark: React.FC<BrandMarkProps> = ({ brand, compact = false, lang = 'en' }) => {
   const subtitleMap: Record<BrandKey, string> = {
-    TaleemPro: 'تعلیم پرو · Academic Suite',
-    EdSof: 'Campus Management ERP',
-    PhilSof: 'Philanthropy & Trust Suite',
+    TaleemPro: tx(lang, 'TaleemPro · Academic Suite', 'تعلیم پرو · تعلیمی سوٹ'),
+    EdSof: tx(lang, 'Campus Management ERP', 'کیمپس مینجمنٹ ای آر پی'),
+    PhilSof: tx(lang, 'Philanthropy & Trust Suite', 'رفاہی اور ٹرسٹ سوٹ'),
   };
 
   return (
@@ -103,7 +105,7 @@ export const BrandMark: React.FC<BrandMarkProps> = ({ brand, compact = false }) 
       {!compact && (
         <div className="min-w-0 border-s border-slate-200 ps-2.5">
           <div className="truncate text-xs font-bold text-[#0077d9] whitespace-nowrap">
-            StaffPay
+            {tx(lang, 'StaffPay', 'اسٹاف پے')}
           </div>
           <div className="truncate text-[10px] font-medium text-slate-500">
             {subtitleMap[brand]}

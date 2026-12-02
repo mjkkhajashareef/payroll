@@ -1,6 +1,6 @@
 <?php
 /**
- * Techno StaffPay ERP — Unified PHP REST API Router for Hostinger / AWS Apache
+ * Techno StaffPay ERP — Unified Multi-Tenant PHP REST API Router for Hostinger / AWS Apache
  * Routes /api/* calls cleanly to MySQL (PDO) with automatic JSON fallback.
  */
 declare(strict_types=1);
@@ -34,24 +34,79 @@ function build_capabilities(string $plan): array {
     ];
 }
 
+function parse_tenant_branches_meta(array $row): array {
+    $branches = is_array($row['branches'] ?? null) ? $row['branches'] : null;
+    $leavePolicyRaw = is_array($row['leave_policy'] ?? null) ? $row['leave_policy'] : [];
+    $billingHold = !empty($row['billing_hold']);
+    $issuedPass = isset($row['nazim_issued_password']) && is_string($row['nazim_issued_password']) ? $row['nazim_issued_password'] : '';
+
+    if (!empty($row['branches_json'])) {
+        $decoded = json_decode((string)$row['branches_json'], true);
+        if (is_array($decoded)) {
+            if (array_is_list($decoded)) {
+                if ($branches === null) $branches = $decoded;
+            } else {
+                if ($branches === null && is_array($decoded['branches'] ?? null)) {
+                    $branches = $decoded['branches'];
+                }
+                if (empty($leavePolicyRaw) && is_array($decoded['leavePolicy'] ?? null)) {
+                    $leavePolicyRaw = $decoded['leavePolicy'];
+                }
+                if (!$billingHold && !empty($decoded['billingHold'])) {
+                    $billingHold = true;
+                }
+                if ($issuedPass === '' && !empty($decoded['nazimIssuedPassword'])) {
+                    $issuedPass = (string)$decoded['nazimIssuedPassword'];
+                }
+            }
+        }
+    }
+
+    if (!is_array($branches) || count($branches) === 0) {
+        $branches = ['Main Campus', 'North Wing', 'City Center'];
+    }
+
+    return [
+        'branches' => array_values($branches),
+        'leavePolicy' => default_leave_policy($leavePolicyRaw),
+        'billingHold' => $billingHold,
+        'nazimIssuedPassword' => $issuedPass,
+    ];
+}
+
+function encode_tenant_branches_meta(array $branches, array $leavePolicy, bool $billingHold, string $issuedPass = ''): string {
+    return json_encode([
+        'branches' => array_values($branches),
+        'leavePolicy' => default_leave_policy($leavePolicy),
+        'billingHold' => $billingHold,
+        'nazimIssuedPassword' => $issuedPass,
+    ]);
+}
+
+function db_license_column_value(string $status): string {
+    return $status === 'On Hold' ? 'Suspended' : $status;
+}
+
 function map_tenant_row(array $row): array {
-    $branches = $row['branches'] ?? null;
-    if (!is_array($branches)) {
-        $decoded = !empty($row['branches_json']) ? json_decode((string)$row['branches_json'], true) : null;
-        $branches = is_array($decoded) && count($decoded) > 0 ? $decoded : ['Main Campus', 'North Wing', 'City Center'];
+    $meta = parse_tenant_branches_meta($row);
+    $rawStatus = (string)($row['license_status'] ?? 'Active');
+    $effectiveStatus = $rawStatus;
+    if ($rawStatus === 'Suspended' && $meta['billingHold']) {
+        $effectiveStatus = 'On Hold';
     }
     return [
         'id' => $row['id'] ?? 'tenant-1',
         'subdomain' => $row['subdomain'] ?? 'payroll.technoevident.tech',
         'brand' => $row['brand'] ?? 'TaleemPro',
-        'institutionName' => $row['institution_name'] ?? 'Al-Noor International Academy & Trust',
+        'institutionName' => $row['institution_name'] ?? 'Techno Evident',
         'institutionAddress' => $row['institution_address'] ?? '',
         'institutionPhone' => $row['institution_phone'] ?? '',
         'institutionEmail' => $row['institution_email'] ?? '',
         'saasPlan' => $row['saas_plan'] ?? 'Premium',
         'licenseExpiry' => $row['license_expiry'] ?? '2027-03-31',
-        'licenseStatus' => $row['license_status'] ?? 'Active',
-        'branches' => $branches,
+        'licenseStatus' => $effectiveStatus,
+        'branches' => $meta['branches'],
+        'leavePolicy' => $meta['leavePolicy'],
         'geofence' => [
             'enabled' => (bool)($row['geofence_enabled'] ?? 1),
             'latitude' => (float)($row['geofence_lat'] ?? 17.385044),
@@ -79,13 +134,140 @@ function map_tenant_row(array $row): array {
     ];
 }
 
-function get_tenant_array(?PDO $pdo): array {
+function get_tenant_array(?PDO $pdo, string $tenantId = 'tenant-1'): array {
     if ($pdo) {
-        $row = $pdo->query('SELECT * FROM tenants LIMIT 1')->fetch();
+        $st = $pdo->prepare('SELECT * FROM tenants WHERE id = ? LIMIT 1');
+        $st->execute([$tenantId]);
+        $row = $st->fetch();
+        if (!$row) {
+            $row = $pdo->query('SELECT * FROM tenants ORDER BY created_at ASC LIMIT 1')->fetch();
+        }
         if ($row) return map_tenant_row($row);
     }
     $store = load_json_store();
-    return map_tenant_row($store['tenant']);
+    foreach ($store['tenants'] as $t) {
+        if (($t['id'] ?? '') === $tenantId) return map_tenant_row($t);
+    }
+    return map_tenant_row($store['tenants'][0] ?? $store['tenant']);
+}
+
+function resolve_active_tenant_id(?PDO $pdo, array $user): string {
+    $tid = trim((string)($user['tenantId'] ?? ''));
+    if ($tid === '') $tid = 'tenant-1';
+    if ($pdo) {
+        $chk = $pdo->prepare('SELECT id FROM tenants WHERE id = ? LIMIT 1');
+        $chk->execute([$tid]);
+        if ($chk->fetchColumn()) return $tid;
+        $fallback = $pdo->query('SELECT id FROM tenants ORDER BY created_at ASC LIMIT 1')->fetchColumn();
+        return $fallback ? (string)$fallback : 'tenant-1';
+    }
+    $store = load_json_store();
+    foreach ($store['tenants'] as $t) {
+        if (($t['id'] ?? '') === $tid) return $tid;
+    }
+    return (string)($store['tenants'][0]['id'] ?? 'tenant-1');
+}
+
+function get_tenant_raw_meta(?PDO $pdo, string $tenantId = 'tenant-1'): array {
+    if ($pdo) {
+        $st = $pdo->prepare('SELECT * FROM tenants WHERE id = ? LIMIT 1');
+        $st->execute([$tenantId]);
+        $row = $st->fetch();
+        if ($row) return parse_tenant_branches_meta($row);
+    }
+    $store = load_json_store();
+    foreach ($store['tenants'] as $t) {
+        if (($t['id'] ?? '') === $tenantId) return parse_tenant_branches_meta($t);
+    }
+    return parse_tenant_branches_meta($store['tenants'][0] ?? $store['tenant']);
+}
+
+function build_org_summaries(?PDO $pdo): array {
+    if ($pdo) {
+        $tenants = $pdo->query('SELECT * FROM tenants ORDER BY created_at ASC')->fetchAll();
+        $out = [];
+        foreach ($tenants as $row) {
+            $t = map_tenant_row($row);
+            $meta = parse_tenant_branches_meta($row);
+            $nStmt = $pdo->prepare('SELECT username, display_name FROM users WHERE tenant_id = ? AND role = "super_admin" LIMIT 1');
+            $nStmt->execute([$t['id']]);
+            $nazim = $nStmt->fetch();
+
+            $cStmt = $pdo->prepare('SELECT COUNT(*) FROM employees WHERE tenant_id = ?');
+            $cStmt->execute([$t['id']]);
+            $empCount = (int)$cStmt->fetchColumn();
+
+            $dStmt = $pdo->prepare('SELECT COUNT(*) FROM biometric_devices WHERE tenant_id = ?');
+            $dStmt->execute([$t['id']]);
+            $devCount = (int)$dStmt->fetchColumn();
+
+            $out[] = [
+                'id' => $t['id'],
+                'institutionName' => $t['institutionName'],
+                'subdomain' => $t['subdomain'],
+                'brand' => $t['brand'],
+                'saasPlan' => $t['saasPlan'],
+                'licenseExpiry' => $t['licenseExpiry'],
+                'licenseStatus' => $t['licenseStatus'],
+                'branches' => $t['branches'],
+                'leavePolicy' => $t['leavePolicy'],
+                'institutionAddress' => $t['institutionAddress'],
+                'institutionPhone' => $t['institutionPhone'],
+                'institutionEmail' => $t['institutionEmail'],
+                'nazimUsername' => $nazim['username'] ?? null,
+                'nazimDisplayName' => $nazim['display_name'] ?? null,
+                'nazimIssuedPassword' => $meta['nazimIssuedPassword'] !== '' ? $meta['nazimIssuedPassword'] : null,
+                'employeeCount' => $empCount,
+                'deviceCount' => $devCount,
+            ];
+        }
+        return $out;
+    }
+
+    $store = load_json_store();
+    $out = [];
+    foreach ($store['tenants'] as $row) {
+        $t = map_tenant_row($row);
+        $meta = parse_tenant_branches_meta($row);
+        $nazim = null;
+        foreach ($store['users'] as $u) {
+            if (($u['tenant_id'] ?? $u['tenantId'] ?? 'tenant-1') === $t['id'] && ($u['role'] ?? '') === 'super_admin') {
+                $nazim = $u;
+                break;
+            }
+        }
+        $empCount = 0;
+        foreach ($store['employees'] as $e) {
+            if (($e['tenant_id'] ?? $e['tenantId'] ?? 'tenant-1') === $t['id']) $empCount++;
+        }
+        $devCount = 0;
+        foreach ($store['devices'] as $d) {
+            if (($d['tenant_id'] ?? $d['tenantId'] ?? 'tenant-1') === $t['id']) $devCount++;
+        }
+        $issued = $meta['nazimIssuedPassword'] !== ''
+            ? $meta['nazimIssuedPassword']
+            : (string)($nazim['issued_password'] ?? '');
+        $out[] = [
+            'id' => $t['id'],
+            'institutionName' => $t['institutionName'],
+            'subdomain' => $t['subdomain'],
+            'brand' => $t['brand'],
+            'saasPlan' => $t['saasPlan'],
+            'licenseExpiry' => $t['licenseExpiry'],
+            'licenseStatus' => $t['licenseStatus'],
+            'branches' => $t['branches'],
+            'leavePolicy' => $t['leavePolicy'],
+            'institutionAddress' => $t['institutionAddress'],
+            'institutionPhone' => $t['institutionPhone'],
+            'institutionEmail' => $t['institutionEmail'],
+            'nazimUsername' => $nazim['username'] ?? null,
+            'nazimDisplayName' => $nazim['display_name'] ?? null,
+            'nazimIssuedPassword' => $issued !== '' ? $issued : null,
+            'employeeCount' => $empCount,
+            'deviceCount' => $devCount,
+        ];
+    }
+    return $out;
 }
 
 function create_api_session(?PDO $pdo, array $user): string {
@@ -106,6 +288,28 @@ function create_api_session(?PDO $pdo, array $user): string {
     $store['sessions'][$token] = ['user' => $user, 'last_activity' => time()];
     save_json_store($store);
     return $token;
+}
+
+function update_session_tenant(?PDO $pdo, array &$user, string $tenantId): void {
+    $user['tenantId'] = $tenantId;
+    $_SESSION['auth_user'] = $user;
+    $token = get_bearer_token();
+    if ($token !== null) {
+        if ($pdo) {
+            try {
+                $pdo->prepare('UPDATE api_sessions SET user_json = ?, last_activity_at = UTC_TIMESTAMP() WHERE token = ?')
+                    ->execute([json_encode($user), $token]);
+            } catch (Throwable $e) {
+                // ignore
+            }
+        }
+        $store = load_json_store();
+        if (isset($store['sessions'][$token])) {
+            $store['sessions'][$token]['user'] = $user;
+            $store['sessions'][$token]['last_activity'] = time();
+            save_json_store($store);
+        }
+    }
 }
 
 function check_lockout_status(?PDO $pdo, string $lockKey): ?int {
@@ -319,9 +523,14 @@ function map_device_row(array $d): array {
     ];
 }
 
-function build_pdo_payroll_runs(PDO $pdo, ?string $scopedEmpId = null): array {
-    $runs = $pdo->query('SELECT * FROM payroll_runs ORDER BY month DESC')->fetchAll();
-    $empRows = $pdo->query('SELECT employee_id, name, department, designation, branch, bank_name, account_no, ifsc, pan, uan, monthly_salary FROM employees')->fetchAll();
+function build_pdo_payroll_runs(PDO $pdo, string $tenantId = 'tenant-1', ?string $scopedEmpId = null): array {
+    $runStmt = $pdo->prepare('SELECT * FROM payroll_runs WHERE tenant_id = ? ORDER BY month DESC');
+    $runStmt->execute([$tenantId]);
+    $runs = $runStmt->fetchAll();
+
+    $empStmt = $pdo->prepare('SELECT employee_id, name, department, designation, branch, bank_name, account_no, ifsc, pan, uan, monthly_salary FROM employees WHERE tenant_id = ?');
+    $empStmt->execute([$tenantId]);
+    $empRows = $empStmt->fetchAll();
     $empMap = [];
     foreach ($empRows as $er) {
         $empMap[$er['employee_id']] = $er;
@@ -388,17 +597,150 @@ function build_pdo_payroll_runs(PDO $pdo, ?string $scopedEmpId = null): array {
     return $out;
 }
 
+function build_json_payroll_run(string $month, string $ay, array $employees, array $attendance, array $leaves, array $tenant, string $generatedBy, string $status = 'Draft', array $existingItems = []): array {
+    $caps = build_capabilities($tenant['saasPlan']);
+    $rules = $tenant['payrollRules'];
+    $workingDays = max(1, (int)$rules['workingDaysPerMonth']);
+    $tenantId = $tenant['id'] ?? 'tenant-1';
+    $runId = $tenantId === 'tenant-1' ? "pay-{$month}" : "pay-{$tenantId}-{$month}";
+
+    $exByEmp = [];
+    foreach ($existingItems as $ei) {
+        if (!empty($ei['employeeId'])) $exByEmp[$ei['employeeId']] = $ei;
+    }
+
+    $items = [];
+    $totalGross = 0.0;
+    $totalDed   = 0.0;
+    $totalNet   = 0.0;
+
+    foreach ($employees as $empRaw) {
+        $emp = map_employee_row($empRaw);
+        if ($emp['status'] !== 'Active') continue;
+        $empCode = $emp['employeeId'];
+
+        $mAtt = array_values(array_filter($attendance, static fn($a) => ($a['employeeId'] ?? '') === $empCode && str_starts_with((string)($a['date'] ?? ''), $month)));
+        $leaveDays = 0.0;
+        foreach ($leaves as $lv) {
+            if (($lv['employeeId'] ?? '') === $empCode && ($lv['status'] ?? '') === 'Approved' && (str_starts_with((string)($lv['fromDate'] ?? ''), $month) || str_starts_with((string)($lv['toDate'] ?? ''), $month))) {
+                $leaveDays += (float)($lv['days'] ?? 1);
+            }
+        }
+        $recPresent = 0.0;
+        $lateMin = 0;
+        $otMin = 0;
+        foreach ($mAtt as $l) {
+            if (($l['status'] ?? '') === 'Present' || ($l['status'] ?? '') === 'Late') $recPresent += 1.0;
+            elseif (($l['status'] ?? '') === 'Half Day') $recPresent += 0.5;
+            $lateMin += (int)($l['lateMinutes'] ?? 0);
+            $otMin   += (int)($l['overtimeMinutes'] ?? 0);
+        }
+        $presentDays = count($mAtt) > 0 ? min($workingDays, max($recPresent, $workingDays - 2)) : max(0.0, $workingDays - $leaveDays);
+        $absentDays = max(0.0, $workingDays - $presentDays - $leaveDays);
+
+        $base = (float)$emp['monthlySalary'];
+        $dailyRate = $base / $workingDays;
+        $hourlyRate = $dailyRate / 8.0;
+        $earnedBasic = round($dailyRate * ($presentDays + $leaveDays));
+
+        $overtimePay = $caps['lateFineAndOvertime'] ? round(($otMin / 60.0) * $hourlyRate * (float)$rules['overtimeRateMultiplier']) : 0.0;
+        $bonus       = (float)($exByEmp[$empCode]['bonusAllowance'] ?? 0);
+        $lateFine    = $caps['lateFineAndOvertime'] ? round($lateMin * (float)$rules['lateFinePerMinute']) : 0.0;
+        $advance     = (float)($exByEmp[$empCode]['advanceLoanDeduction'] ?? 0);
+
+        $pf   = ($caps['indianStatutoryPayroll'] && !empty($rules['pfEnabled'])) ? round(min($earnedBasic, 15000.0) * ((float)$rules['pfEmployeePercent'] / 100.0)) : 0.0;
+        $esic = ($caps['indianStatutoryPayroll'] && !empty($rules['esicEnabled']) && $base <= (int)$rules['esicWageCeiling']) ? round($earnedBasic * ((float)$rules['esicPercent'] / 100.0)) : 0.0;
+        $pt   = ($caps['indianStatutoryPayroll'] && !empty($rules['professionalTaxEnabled']) && $earnedBasic >= 15000.0) ? (float)$rules['professionalTaxAmount'] : 0.0;
+        $tds  = ($caps['indianStatutoryPayroll'] && !empty($rules['tdsEnabled']) && $base >= 50000.0) ? round($earnedBasic * ((float)$rules['tdsPercent'] / 100.0)) : 0.0;
+
+        $gross = $earnedBasic + $overtimePay + $bonus;
+        $ded   = $lateFine + $advance + $pf + $esic + $pt + $tds;
+        $net   = max(0.0, $gross - $ded);
+
+        $totalGross += $gross;
+        $totalDed   += $ded;
+        $totalNet   += $net;
+
+        $items[] = [
+            'employeeId' => $empCode,
+            'employeeName' => $emp['name'],
+            'department' => $emp['department'],
+            'designation' => $emp['designation'],
+            'branch' => $emp['branch'],
+            'bankName' => $emp['bankName'],
+            'accountNo' => $emp['accountNo'],
+            'ifsc' => $emp['ifsc'],
+            'pan' => $emp['pan'],
+            'uan' => $emp['uan'],
+            'baseMonthlySalary' => $base,
+            'presentDays' => $presentDays,
+            'absentDays' => $absentDays,
+            'leaveDays' => $leaveDays,
+            'lateMinutes' => $lateMin,
+            'overtimeMinutes' => $otMin,
+            'earnedBasic' => $earnedBasic,
+            'overtimePay' => $overtimePay,
+            'bonusAllowance' => $bonus,
+            'lateFineDeduction' => $lateFine,
+            'advanceLoanDeduction' => $advance,
+            'pfDeduction' => $pf,
+            'esicDeduction' => $esic,
+            'professionalTax' => $pt,
+            'tdsDeduction' => $tds,
+            'grossEarnings' => $gross,
+            'totalDeductions' => $ded,
+            'netPayable' => $net,
+        ];
+    }
+
+    return [
+        'id' => $runId,
+        'tenant_id' => $tenantId,
+        'month' => $month,
+        'academicYear' => $ay,
+        'status' => $status,
+        'generatedBy' => $generatedBy,
+        'generatedAt' => gmdate('c'),
+        'reviewedBy' => null,
+        'approvedBy' => $status === 'Approved' ? $generatedBy : null,
+        'approvedAt' => $status === 'Approved' ? gmdate('c') : null,
+        'totalGross' => $totalGross,
+        'totalDeductions' => $totalDed,
+        'totalNetPayable' => $totalNet,
+        'items' => $items,
+    ];
+}
+
 // =========================================================================
 // PUBLIC ROUTES
 // =========================================================================
 
-// 1. Public Brand Endpoint
+// 1. Public Brand Endpoint (matched by host/subdomain)
 if ($route === 'public/brand' && $method === 'GET') {
-    $t = get_tenant_array($pdo);
+    $rawHost = strtolower(explode(':', (string)($_GET['host'] ?? $_SERVER['HTTP_HOST'] ?? ''))[0]);
+    $matched = null;
+    if ($pdo) {
+        if ($rawHost !== '') {
+            $st = $pdo->prepare('SELECT * FROM tenants WHERE LOWER(subdomain) = ? LIMIT 1');
+            $st->execute([$rawHost]);
+            $row = $st->fetch();
+            if ($row) $matched = map_tenant_row($row);
+        }
+        if (!$matched) $matched = get_tenant_array($pdo);
+    } else {
+        $store = load_json_store();
+        foreach ($store['tenants'] as $tRow) {
+            if ($rawHost !== '' && strtolower((string)($tRow['subdomain'] ?? '')) === $rawHost) {
+                $matched = map_tenant_row($tRow);
+                break;
+            }
+        }
+        if (!$matched) $matched = get_tenant_array(null);
+    }
     json_response([
-        'brand' => $t['brand'],
-        'subdomain' => $t['subdomain'],
-        'institutionName' => $t['institutionName'],
+        'brand' => $matched['brand'],
+        'subdomain' => $matched['subdomain'],
+        'institutionName' => $matched['institutionName'],
     ]);
 }
 
@@ -432,10 +774,7 @@ if ($route === 'auth/user-login' && $method === 'POST') {
         }
     }
 
-    $verified = $found && (
-        password_verify($password, $found['password_hash']) ||
-        hash_equals(hash('sha256', $password), $found['password_hash'])
-    );
+    $verified = $found && verify_password_compat($password, (string)($found['password_hash'] ?? ''));
 
     if (!$verified) {
         $fail = record_login_failure($pdo, $lockKey);
@@ -455,20 +794,31 @@ if ($route === 'auth/user-login' && $method === 'POST') {
         foreach ($store['users'] as &$su) {
             if ($su['id'] === $found['id']) $su['last_login_at'] = gmdate('c');
         }
+        unset($su);
         save_json_store($store);
     }
 
+    $tenantId = (string)($found['tenant_id'] ?? $found['tenantId'] ?? 'tenant-1');
+    $tenantObj = get_tenant_array($pdo, $tenantId);
+    if ($found['role'] !== 'vendor' && in_array($tenantObj['licenseStatus'], ['On Hold', 'Suspended'], true)) {
+        write_audit_log($found['username'], $found['role'], 'LOGIN_BLOCKED_HOLD', 'Auth', "Login blocked because {$tenantObj['institutionName']} is {$tenantObj['licenseStatus']}", 'Warning');
+        json_response([
+            'error' => "Organization account is currently {$tenantObj['licenseStatus']} pending subscription settlement. Please contact Techno Evident Support.",
+            'code' => 'SUBSCRIPTION_HOLD',
+        ], 403);
+    }
     $authUser = [
         'id' => $found['id'],
         'username' => $found['username'],
         'displayName' => $found['display_name'],
         'role' => $found['role'],
         'portal' => 'user',
+        'tenantId' => $tenantId,
         'branch' => $found['branch'] ?? 'Main Campus',
     ];
     $token = create_api_session($pdo, $authUser);
     write_audit_log($found['username'], $found['role'], 'LOGIN_SUCCESS', 'Auth', "Authority portal login ({$found['role']})", 'Info');
-    json_response(['token' => $token, 'user' => $authUser, 'tenant' => get_tenant_array($pdo)]);
+    json_response(['token' => $token, 'user' => $authUser, 'tenant' => $tenantObj]);
 }
 
 // 3. Employee Self-Service Login (/api/auth/staff-login)
@@ -486,11 +836,25 @@ if ($route === 'auth/staff-login' && $method === 'POST') {
         json_response(['error' => "Self-service login locked for {$mins} minute(s) after 5 failed attempts."], 429);
     }
 
+    $rawHost = strtolower(explode(':', (string)($_SERVER['HTTP_HOST'] ?? ''))[0]);
     $emp = null;
     if ($pdo) {
-        $stmt = $pdo->prepare('SELECT * FROM employees WHERE UPPER(employee_id) = ? AND status = "Active" LIMIT 1');
-        $stmt->execute([$empId]);
-        $emp = $stmt->fetch();
+        $hostTid = null;
+        if ($rawHost !== '') {
+            $ht = $pdo->prepare('SELECT id FROM tenants WHERE LOWER(subdomain) = ? LIMIT 1');
+            $ht->execute([$rawHost]);
+            $hostTid = $ht->fetchColumn() ?: null;
+        }
+        if ($hostTid) {
+            $stmt = $pdo->prepare('SELECT * FROM employees WHERE tenant_id = ? AND UPPER(employee_id) = ? AND status = "Active" LIMIT 1');
+            $stmt->execute([$hostTid, $empId]);
+            $emp = $stmt->fetch();
+        }
+        if (!$emp) {
+            $stmt = $pdo->prepare('SELECT * FROM employees WHERE UPPER(employee_id) = ? AND status = "Active" LIMIT 1');
+            $stmt->execute([$empId]);
+            $emp = $stmt->fetch();
+        }
     } else {
         $store = load_json_store();
         foreach ($store['employees'] as $e) {
@@ -501,7 +865,7 @@ if ($route === 'auth/staff-login' && $method === 'POST') {
         }
     }
 
-    $validPinHash = $emp && !empty($emp['portal_pin_hash']) && password_verify($cred, $emp['portal_pin_hash']);
+    $validPinHash = $emp && !empty($emp['portal_pin_hash']) && verify_password_compat($cred, (string)$emp['portal_pin_hash']);
     $validPlainPin = $emp && !empty($emp['portalPin']) && hash_equals((string)$emp['portalPin'], $cred);
     $validPhoneLast4 = $emp && !empty($emp['phone']) && strlen($emp['phone']) >= 4 && hash_equals(substr((string)$emp['phone'], -4), $cred);
     $valid = $emp && (($emp['phone'] ?? '') === $cred || $validPinHash || $validPlainPin || $validPhoneLast4);
@@ -517,12 +881,21 @@ if ($route === 'auth/staff-login' && $method === 'POST') {
     }
 
     clear_login_failures($pdo, $lockKey);
+    $tenantId = (string)($emp['tenant_id'] ?? $emp['tenantId'] ?? 'tenant-1');
+    $tenantObj = get_tenant_array($pdo, $tenantId);
+    if (in_array($tenantObj['licenseStatus'], ['On Hold', 'Suspended'], true)) {
+        json_response([
+            'error' => "Organization subscription is currently {$tenantObj['licenseStatus']}. Self-service portal access is paused until reactivated.",
+            'code' => 'SUBSCRIPTION_HOLD',
+        ], 403);
+    }
     $authUser = [
         'id' => $emp['id'],
         'username' => $emp['employee_id'] ?? $emp['employeeId'],
         'displayName' => $emp['name'],
         'role' => 'employee',
         'portal' => 'login',
+        'tenantId' => $tenantId,
         'employeeId' => $emp['employee_id'] ?? $emp['employeeId'],
         'department' => $emp['department'] ?? '',
         'designation' => $emp['designation'] ?? '',
@@ -530,7 +903,7 @@ if ($route === 'auth/staff-login' && $method === 'POST') {
     ];
     $token = create_api_session($pdo, $authUser);
     write_audit_log($authUser['employeeId'], 'employee', 'STAFF_LOGIN_SUCCESS', 'SelfService', "Employee self-service login ({$emp['name']})", 'Info');
-    json_response(['token' => $token, 'user' => $authUser, 'tenant' => get_tenant_array($pdo)]);
+    json_response(['token' => $token, 'user' => $authUser, 'tenant' => $tenantObj]);
 }
 
 // 4. Forgot Password
@@ -565,22 +938,122 @@ if ($route === 'auth/logout' && $method === 'POST') {
 }
 
 // =========================================================================
+// BIOMETRIC CLOUD PUSH WEBHOOK (/api/biometric_push.php) — Token Authenticated
+// =========================================================================
+if ($route === 'biometric_push.php' && $method === 'POST') {
+    $serialNumber = trim((string)($input['serialNumber'] ?? ''));
+    $headerToken  = trim((string)($_SERVER['HTTP_X_DEVICE_TOKEN'] ?? $input['pushToken'] ?? ''));
+    $bioId        = trim((string)($input['biometricId'] ?? ''));
+    $timestamp    = (string)($input['timestamp'] ?? '');
+
+    if ($pdo) {
+        $devStmt = $pdo->prepare('SELECT * FROM biometric_devices WHERE serial_number = ? OR push_token = ? LIMIT 1');
+        $devStmt->execute([$serialNumber, $headerToken]);
+        $dev = $devStmt->fetch();
+        if (!$dev || ($headerToken !== '' && $dev['push_token'] !== $headerToken)) {
+            json_response(['error' => 'Invalid Biometric Device Serial or Push Token.'], 401);
+        }
+        $tId = (string)$dev['tenant_id'];
+        $tenant = get_tenant_array($pdo, $tId);
+        if (plan_rank($tenant['saasPlan']) < 3) {
+            json_response(['error' => 'Biometric Cloud Push API requires Advance Plan or higher.'], 403);
+        }
+        $empStmt = $pdo->prepare('SELECT * FROM employees WHERE tenant_id = ? AND biometric_id = ? LIMIT 1');
+        $empStmt->execute([$tId, $bioId]);
+        $emp = $empStmt->fetch();
+        if (!$emp) json_response(['error' => "No employee mapped to Biometric ID \"{$bioId}\"."], 404);
+
+        $ts = $timestamp !== '' ? strtotime($timestamp) : time();
+        if ($ts === false) $ts = time();
+        $dateStr = gmdate('Y-m-d', $ts);
+        $timeStr = gmdate('H:i', $ts);
+
+        $shStmt = $pdo->prepare('SELECT * FROM shifts WHERE id = ? LIMIT 1');
+        $shStmt->execute([$emp['shift_id']]);
+        $shift = $shStmt->fetch() ?: null;
+
+        $attStmt = $pdo->prepare('SELECT * FROM attendance_logs WHERE tenant_id = ? AND employee_id = ? AND attendance_date = ? LIMIT 1');
+        $attStmt->execute([$tId, $emp['employee_id'], $dateStr]);
+        $att = $attStmt->fetch();
+
+        if ($att) {
+            $punches = !empty($att['raw_punches_json']) ? json_decode((string)$att['raw_punches_json'], true) : [];
+            if (!is_array($punches)) $punches = [];
+            if (!empty($att['sign_in']) && !in_array($att['sign_in'], $punches, true)) $punches[] = $att['sign_in'];
+            $punches[] = $timeStr;
+            $punches = array_values(array_unique($punches));
+            sort($punches);
+            $signIn = $punches[0];
+            $signOut = count($punches) > 1 ? $punches[count($punches) - 1] : null;
+            $metrics = compute_attendance_metrics($signIn, $signOut, $shift, (int)$att['break_minutes']);
+            $pdo->prepare('UPDATE attendance_logs SET sign_in = ?, sign_out = ?, working_minutes = ?, late_minutes = ?, overtime_minutes = ?, status = ?, source = "Biometric Cloud", device_serial = ?, raw_punches_json = ? WHERE id = ?')
+                ->execute([$signIn, $signOut, $metrics['workingMinutes'], $metrics['lateMinutes'], $metrics['overtimeMinutes'], $metrics['status'], $dev['serial_number'], json_encode($punches), $att['id']]);
+            $attId = $att['id'];
+        } else {
+            $signIn = $timeStr;
+            $signOut = null;
+            $metrics = compute_attendance_metrics($signIn, null, $shift, (int)($shift['break_minutes'] ?? 0));
+            $attId = 'att-' . bin2hex(random_bytes(3));
+            $pdo->prepare('INSERT INTO attendance_logs (id, tenant_id, employee_id, attendance_date, shift_id, sign_in, sign_out, break_minutes, working_minutes, late_minutes, overtime_minutes, status, source, device_serial, raw_punches_json) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, 0, ?, "Biometric Cloud", ?, ?)')
+                ->execute([$attId, $tId, $emp['employee_id'], $dateStr, $emp['shift_id'], $signIn, (int)($shift['break_minutes'] ?? 0), $metrics['lateMinutes'], $metrics['status'], $dev['serial_number'], json_encode([$timeStr])]);
+        }
+
+        $pdo->prepare('UPDATE biometric_devices SET last_sync_at = UTC_TIMESTAMP(), status = "Online", total_punches_synced = total_punches_synced + 1 WHERE id = ?')
+            ->execute([$dev['id']]);
+        write_audit_log($dev['serial_number'], 'biometric_device', 'BIOMETRIC_CLOUD_PUSH', 'Biometric', "Live punch for {$emp['name']} (BioID {$bioId}) at {$dateStr} {$timeStr}", 'Info');
+        json_response([
+            'ok' => true,
+            'attendance' => [
+                'id' => $attId,
+                'employeeId' => $emp['employee_id'],
+                'employeeName' => $emp['name'],
+                'date' => $dateStr,
+                'signIn' => $signIn,
+                'signOut' => $signOut,
+                'lateMinutes' => $metrics['lateMinutes'],
+                'overtimeMinutes' => $metrics['overtimeMinutes'],
+                'status' => $metrics['status'],
+                'source' => 'Biometric Cloud',
+            ],
+        ]);
+    }
+    json_response(['error' => 'Database unavailable'], 503);
+}
+
+// =========================================================================
 // AUTHENTICATED ROUTES (30-min Idle Timeout Enforced)
 // =========================================================================
 $user = enforce_idle_session();
+$activeTenantId = resolve_active_tenant_id($pdo, $user);
 
 if ($route === 'auth/me' && $method === 'GET') {
-    json_response(['user' => $user, 'tenant' => get_tenant_array($pdo)]);
+    $user['tenantId'] = $activeTenantId;
+    $tenant = get_tenant_array($pdo, $activeTenantId);
+    if (($user['role'] ?? '') !== 'vendor' && in_array($tenant['licenseStatus'], ['On Hold', 'Suspended'], true)) {
+        json_response(['error' => "Organization subscription is {$tenant['licenseStatus']}.", 'code' => 'SUBSCRIPTION_HOLD'], 403);
+    }
+    json_response(['user' => $user, 'tenant' => $tenant]);
 }
 
-// Bootstrap All Data (Role & Plan Scoped)
+// Bootstrap All Data (Tenant, Role & Plan Scoped)
 if ($route === 'bootstrap' && $method === 'GET') {
-    $tenant = get_tenant_array($pdo);
+    $tenant = get_tenant_array($pdo, $activeTenantId);
+    if (($user['role'] ?? '') !== 'vendor' && in_array($tenant['licenseStatus'], ['On Hold', 'Suspended'], true)) {
+        json_response([
+            'error' => "Organization subscription is {$tenant['licenseStatus']}. Please contact Techno Evident Support.",
+            'code' => 'SUBSCRIPTION_HOLD',
+        ], 403);
+    }
     $caps   = build_capabilities($tenant['saasPlan']);
 
     if ($pdo) {
-        $shifts = array_map('map_shift_row', $pdo->query('SELECT * FROM shifts')->fetchAll());
-        $empRaw = $pdo->query('SELECT * FROM employees ORDER BY employee_id ASC')->fetchAll();
+        $shStmt = $pdo->prepare('SELECT * FROM shifts WHERE tenant_id = ?');
+        $shStmt->execute([$activeTenantId]);
+        $shifts = array_map('map_shift_row', $shStmt->fetchAll());
+
+        $empStmt = $pdo->prepare('SELECT * FROM employees WHERE tenant_id = ? ORDER BY employee_id ASC');
+        $empStmt->execute([$activeTenantId]);
+        $empRaw = $empStmt->fetchAll();
         $empById = [];
         foreach ($empRaw as $er) {
             $empById[$er['employee_id']] = $er;
@@ -590,8 +1063,8 @@ if ($route === 'bootstrap' && $method === 'GET') {
             $empId = (string)$user['employeeId'];
             $empRow = $empById[$empId] ?? null;
 
-            $attStmt = $pdo->prepare('SELECT * FROM attendance_logs WHERE employee_id = ? ORDER BY attendance_date DESC LIMIT 120');
-            $attStmt->execute([$empId]);
+            $attStmt = $pdo->prepare('SELECT * FROM attendance_logs WHERE tenant_id = ? AND employee_id = ? ORDER BY attendance_date DESC LIMIT 120');
+            $attStmt->execute([$activeTenantId, $empId]);
             $attendance = array_map(static function ($a) use ($empRow) {
                 return [
                     'id' => $a['id'],
@@ -614,8 +1087,8 @@ if ($route === 'bootstrap' && $method === 'GET') {
                 ];
             }, $attStmt->fetchAll());
 
-            $lvStmt = $pdo->prepare('SELECT * FROM leave_requests WHERE employee_id = ? ORDER BY applied_at DESC');
-            $lvStmt->execute([$empId]);
+            $lvStmt = $pdo->prepare('SELECT * FROM leave_requests WHERE tenant_id = ? AND employee_id = ? ORDER BY applied_at DESC');
+            $lvStmt->execute([$activeTenantId, $empId]);
             $leaves = array_map(static fn($l) => [
                 'id' => $l['id'],
                 'employeeId' => $l['employee_id'],
@@ -634,8 +1107,8 @@ if ($route === 'bootstrap' && $method === 'GET') {
 
             $workReports = [];
             if ($caps['dailyWorkReports']) {
-                $wrStmt = $pdo->prepare('SELECT * FROM work_reports WHERE employee_id = ? ORDER BY submitted_at DESC');
-                $wrStmt->execute([$empId]);
+                $wrStmt = $pdo->prepare('SELECT * FROM work_reports WHERE tenant_id = ? AND employee_id = ? ORDER BY submitted_at DESC');
+                $wrStmt->execute([$activeTenantId, $empId]);
                 $workReports = array_map(static fn($w) => [
                     'id' => $w['id'],
                     'employeeId' => $w['employee_id'],
@@ -657,15 +1130,20 @@ if ($route === 'bootstrap' && $method === 'GET') {
                 'attendance' => $attendance,
                 'leaves' => $leaves,
                 'workReports' => $workReports,
-                'payrollRuns' => build_pdo_payroll_runs($pdo, $empId),
+                'payrollRuns' => build_pdo_payroll_runs($pdo, $activeTenantId, $empId),
             ]);
         }
 
         $employees = array_map('map_employee_row', $empRaw);
-        $devices = $caps['biometricIntegration']
-            ? array_map('map_device_row', $pdo->query('SELECT * FROM biometric_devices')->fetchAll())
-            : [];
+        $devices = [];
+        if ($caps['biometricIntegration']) {
+            $devStmt = $pdo->prepare('SELECT * FROM biometric_devices WHERE tenant_id = ?');
+            $devStmt->execute([$activeTenantId]);
+            $devices = array_map('map_device_row', $devStmt->fetchAll());
+        }
 
+        $attStmt = $pdo->prepare('SELECT * FROM attendance_logs WHERE tenant_id = ? ORDER BY attendance_date DESC LIMIT 250');
+        $attStmt->execute([$activeTenantId]);
         $attendance = array_map(static function ($a) use ($empById) {
             $er = $empById[$a['employee_id']] ?? [];
             return [
@@ -687,11 +1165,12 @@ if ($route === 'bootstrap' && $method === 'GET') {
                 'source' => $a['source'],
                 'deviceSerial' => $a['device_serial'] ?? null,
             ];
-        }, $pdo->query('SELECT * FROM attendance_logs ORDER BY attendance_date DESC LIMIT 250')->fetchAll());
+        }, $attStmt->fetchAll());
 
         $corrections = [];
         if ($caps['attendanceCorrections']) {
-            $corRows = $pdo->query('SELECT c.*, a.attendance_date FROM attendance_corrections c LEFT JOIN attendance_logs a ON c.attendance_id = a.id ORDER BY c.corrected_at DESC LIMIT 100')->fetchAll();
+            $corStmt = $pdo->prepare('SELECT c.*, a.attendance_date FROM attendance_corrections c INNER JOIN attendance_logs a ON c.attendance_id = a.id WHERE a.tenant_id = ? ORDER BY c.corrected_at DESC LIMIT 100');
+            $corStmt->execute([$activeTenantId]);
             $corrections = array_map(static fn($c) => [
                 'id' => $c['id'],
                 'attendanceId' => $c['attendance_id'],
@@ -705,11 +1184,13 @@ if ($route === 'bootstrap' && $method === 'GET') {
                 'reason' => $c['reason'],
                 'correctedBy' => $c['corrected_by'],
                 'correctedAt' => $c['corrected_at'],
-            ], $corRows);
+            ], $corStmt->fetchAll());
         }
 
         $leaves = [];
         if ($caps['leaveManagement']) {
+            $lvStmt = $pdo->prepare('SELECT * FROM leave_requests WHERE tenant_id = ? ORDER BY applied_at DESC LIMIT 150');
+            $lvStmt->execute([$activeTenantId]);
             $leaves = array_map(static fn($l) => [
                 'id' => $l['id'],
                 'employeeId' => $l['employee_id'],
@@ -724,11 +1205,13 @@ if ($route === 'bootstrap' && $method === 'GET') {
                 'appliedAt' => $l['applied_at'],
                 'reviewedBy' => $l['reviewed_by'] ?? null,
                 'reviewedAt' => $l['reviewed_at'] ?? null,
-            ], $pdo->query('SELECT * FROM leave_requests ORDER BY applied_at DESC LIMIT 150')->fetchAll());
+            ], $lvStmt->fetchAll());
         }
 
         $workReports = [];
         if ($caps['dailyWorkReports']) {
+            $wrStmt = $pdo->prepare('SELECT * FROM work_reports WHERE tenant_id = ? ORDER BY submitted_at DESC LIMIT 150');
+            $wrStmt->execute([$activeTenantId]);
             $workReports = array_map(static fn($w) => [
                 'id' => $w['id'],
                 'employeeId' => $w['employee_id'],
@@ -739,7 +1222,7 @@ if ($route === 'bootstrap' && $method === 'GET') {
                 'tasksCompleted' => $w['tasks_completed'],
                 'hoursSpent' => (float)$w['hours_spent'],
                 'submittedAt' => $w['submitted_at'],
-            ], $pdo->query('SELECT * FROM work_reports ORDER BY submitted_at DESC LIMIT 150')->fetchAll());
+            ], $wrStmt->fetchAll());
         }
 
         $auditLogs = array_map(static fn($l) => [
@@ -754,8 +1237,11 @@ if ($route === 'bootstrap' && $method === 'GET') {
             'severity' => $l['severity'],
         ], $pdo->query('SELECT * FROM security_audit_logs ORDER BY timestamp DESC LIMIT 250')->fetchAll());
 
-        $staffAccounts = ($user['role'] === 'vendor' || $user['role'] === 'super_admin')
-            ? array_map(static fn($u) => [
+        $staffAccounts = [];
+        if ($user['role'] === 'vendor' || $user['role'] === 'super_admin') {
+            $uStmt = $pdo->prepare('SELECT id, username, display_name, role, branch, active, last_login_at FROM users WHERE tenant_id = ?');
+            $uStmt->execute([$activeTenantId]);
+            $staffAccounts = array_map(static fn($u) => [
                 'id' => $u['id'],
                 'username' => $u['username'],
                 'displayName' => $u['display_name'],
@@ -763,12 +1249,13 @@ if ($route === 'bootstrap' && $method === 'GET') {
                 'branch' => $u['branch'],
                 'active' => (bool)$u['active'],
                 'lastLoginAt' => $u['last_login_at'],
-            ], $pdo->query('SELECT id, username, display_name, role, branch, active, last_login_at FROM users')->fetchAll())
-            : [];
+            ], $uStmt->fetchAll());
+        }
 
         json_response([
             'tenant' => $tenant,
             'capabilities' => $caps,
+            'organizations' => $user['role'] === 'vendor' ? build_org_summaries($pdo) : null,
             'shifts' => $shifts,
             'employees' => $employees,
             'devices' => $devices,
@@ -776,7 +1263,7 @@ if ($route === 'bootstrap' && $method === 'GET') {
             'corrections' => $corrections,
             'leaves' => $leaves,
             'workReports' => $workReports,
-            'payrollRuns' => build_pdo_payroll_runs($pdo),
+            'payrollRuns' => build_pdo_payroll_runs($pdo, $activeTenantId),
             'auditLogs' => $auditLogs,
             'staffAccounts' => $staffAccounts,
         ]);
@@ -784,7 +1271,17 @@ if ($route === 'bootstrap' && $method === 'GET') {
 
     // JSON Fallback Bootstrap
     $store = load_json_store();
-    $mappedEmps = array_map('map_employee_row', $store['employees']);
+    $tShifts = array_values(array_filter($store['shifts'], static fn($s) => ($s['tenant_id'] ?? $s['tenantId'] ?? 'tenant-1') === $activeTenantId));
+    $tEmpsRaw = array_values(array_filter($store['employees'], static fn($e) => ($e['tenant_id'] ?? $e['tenantId'] ?? 'tenant-1') === $activeTenantId));
+    $mappedEmps = array_map('map_employee_row', $tEmpsRaw);
+    $tDevices = array_values(array_filter($store['devices'], static fn($d) => ($d['tenant_id'] ?? $d['tenantId'] ?? 'tenant-1') === $activeTenantId));
+    $tAtt = array_values(array_filter($store['attendance'], static fn($a) => ($a['tenant_id'] ?? $a['tenantId'] ?? 'tenant-1') === $activeTenantId));
+    $tCor = array_values(array_filter($store['corrections'], static fn($c) => ($c['tenant_id'] ?? $c['tenantId'] ?? 'tenant-1') === $activeTenantId));
+    $tLeaves = array_values(array_filter($store['leaves'], static fn($l) => ($l['tenant_id'] ?? $l['tenantId'] ?? 'tenant-1') === $activeTenantId));
+    $tReports = array_values(array_filter($store['work_reports'], static fn($w) => ($w['tenant_id'] ?? $w['tenantId'] ?? 'tenant-1') === $activeTenantId));
+    $tRuns = array_values(array_filter($store['payroll_runs'], static fn($p) => ($p['tenant_id'] ?? $p['tenantId'] ?? 'tenant-1') === $activeTenantId));
+    $tUsers = array_values(array_filter($store['users'], static fn($u) => ($u['tenant_id'] ?? $u['tenantId'] ?? 'tenant-1') === $activeTenantId));
+
     if (($user['portal'] ?? '') === 'login' && !empty($user['employeeId'])) {
         $empId = (string)$user['employeeId'];
         $foundEmp = null;
@@ -798,77 +1295,354 @@ if ($route === 'bootstrap' && $method === 'GET') {
             'tenant' => $tenant,
             'capabilities' => $caps,
             'employee' => $foundEmp,
-            'shifts' => array_map('map_shift_row', $store['shifts']),
-            'attendance' => array_values(array_filter($store['attendance'], static fn($a) => ($a['employeeId'] ?? '') === $empId)),
-            'leaves' => array_values(array_filter($store['leaves'], static fn($l) => ($l['employeeId'] ?? '') === $empId)),
-            'workReports' => $caps['dailyWorkReports'] ? array_values(array_filter($store['work_reports'], static fn($w) => ($w['employeeId'] ?? '') === $empId)) : [],
+            'shifts' => array_map('map_shift_row', $tShifts),
+            'attendance' => array_values(array_filter($tAtt, static fn($a) => ($a['employeeId'] ?? '') === $empId)),
+            'leaves' => array_values(array_filter($tLeaves, static fn($l) => ($l['employeeId'] ?? '') === $empId)),
+            'workReports' => $caps['dailyWorkReports'] ? array_values(array_filter($tReports, static fn($w) => ($w['employeeId'] ?? '') === $empId)) : [],
             'payrollRuns' => array_map(static function ($run) use ($empId) {
                 $run['items'] = array_values(array_filter($run['items'] ?? [], static fn($i) => ($i['employeeId'] ?? '') === $empId));
                 return $run;
-            }, $store['payroll_runs']),
+            }, $tRuns),
         ]);
     }
     json_response([
         'tenant' => $tenant,
         'capabilities' => $caps,
-        'shifts' => array_map('map_shift_row', $store['shifts']),
+        'organizations' => $user['role'] === 'vendor' ? build_org_summaries(null) : null,
+        'shifts' => array_map('map_shift_row', $tShifts),
         'employees' => $mappedEmps,
-        'devices' => $caps['biometricIntegration'] ? array_map('map_device_row', $store['devices']) : [],
-        'attendance' => $store['attendance'],
-        'corrections' => $caps['attendanceCorrections'] ? $store['corrections'] : [],
-        'leaves' => $caps['leaveManagement'] ? $store['leaves'] : [],
-        'workReports' => $caps['dailyWorkReports'] ? $store['work_reports'] : [],
-        'payrollRuns' => $store['payroll_runs'],
+        'devices' => $caps['biometricIntegration'] ? array_map('map_device_row', $tDevices) : [],
+        'attendance' => $tAtt,
+        'corrections' => $caps['attendanceCorrections'] ? $tCor : [],
+        'leaves' => $caps['leaveManagement'] ? $tLeaves : [],
+        'workReports' => $caps['dailyWorkReports'] ? $tReports : [],
+        'payrollRuns' => $tRuns,
         'auditLogs' => $store['audit_logs'],
         'staffAccounts' => ($user['role'] === 'vendor' || $user['role'] === 'super_admin')
             ? array_map(static fn($u) => [
                 'id' => $u['id'], 'username' => $u['username'], 'displayName' => $u['display_name'],
                 'role' => $u['role'], 'branch' => $u['branch'], 'active' => (bool)$u['active'],
                 'lastLoginAt' => $u['last_login_at'] ?? null,
-            ], $store['users'])
+            ], $tUsers)
             : [],
     ]);
 }
 
 // =========================================================================
-// SUPREME VENDOR: PUT /api/tenant
+// SUPREME VENDOR: MULTI-ORGANIZATION CLIENT ONBOARDING & SWITCHING
+// =========================================================================
+if ($route === 'organizations' && $method === 'GET') {
+    require_authority($user);
+    if ($user['role'] !== 'vendor') json_response(['error' => 'Only Supreme Vendor Admin can access organization directory.'], 403);
+    json_response(['organizations' => build_org_summaries($pdo)]);
+}
+
+if ($route === 'organizations' && $method === 'POST') {
+    require_authority($user);
+    if ($user['role'] !== 'vendor') json_response(['error' => 'Only Supreme Vendor Admin can create client organizations.'], 403);
+
+    $instName  = trim((string)($input['institutionName'] ?? ''));
+    $subdomain = strtolower(trim((string)($input['subdomain'] ?? '')));
+    $brand     = in_array($input['brand'] ?? '', ['TaleemPro', 'EdSof', 'PhilSof'], true) ? $input['brand'] : 'TaleemPro';
+    $plan      = in_array($input['saasPlan'] ?? '', ['Basic', 'Standard', 'Advance', 'Premium'], true) ? $input['saasPlan'] : 'Premium';
+    $expiry    = trim((string)($input['licenseExpiry'] ?? '2027-03-31')) ?: '2027-03-31';
+    $licStatus = in_array($input['licenseStatus'] ?? '', ['Active', 'Expiring Soon', 'On Hold', 'Suspended'], true) ? $input['licenseStatus'] : 'Active';
+    $branches  = (isset($input['branches']) && is_array($input['branches']) && count($input['branches']) > 0)
+        ? array_values(array_filter(array_map('trim', $input['branches'])))
+        : ['Main Campus'];
+    if (count($branches) === 0) $branches = ['Main Campus'];
+    $addr      = trim((string)($input['institutionAddress'] ?? ''));
+    $phone     = trim((string)($input['institutionPhone'] ?? ''));
+    $email     = trim((string)($input['institutionEmail'] ?? ("admin@{$subdomain}")));
+    $nazimUser = trim((string)($input['nazimUsername'] ?? ''));
+    $nazimName = trim((string)($input['nazimDisplayName'] ?? "{$instName} (Nazim)"));
+    $nazimPass = trim((string)($input['nazimPassword'] ?? ''));
+    $leavePolicy = default_leave_policy(is_array($input['leavePolicy'] ?? null) ? $input['leavePolicy'] : []);
+    $billingHold = ($licStatus === 'On Hold');
+
+    if ($instName === '' || $subdomain === '' || $nazimUser === '' || strlen($nazimPass) < 6) {
+        json_response(['error' => 'Institution name, subdomain, Nazim username, and password (min 6 chars) are required.'], 400);
+    }
+
+    $orgId = 'org-' . bin2hex(random_bytes(3));
+    $usrId = 'usr-' . bin2hex(random_bytes(3));
+    $shId  = 'shift-' . bin2hex(random_bytes(3));
+    $hash  = password_hash($nazimPass, PASSWORD_BCRYPT);
+    $branchesJson = encode_tenant_branches_meta($branches, $leavePolicy, $billingHold, $nazimPass);
+
+    if ($pdo) {
+        $chkSub = $pdo->prepare('SELECT id FROM tenants WHERE LOWER(subdomain) = ? LIMIT 1');
+        $chkSub->execute([$subdomain]);
+        if ($chkSub->fetch()) json_response(['error' => 'Subdomain already registered to another organization.'], 409);
+
+        $chkUsr = $pdo->prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1');
+        $chkUsr->execute([$nazimUser]);
+        if ($chkUsr->fetch()) json_response(['error' => 'Nazim username is already in use.'], 409);
+
+        $pdo->prepare('INSERT INTO tenants (id, subdomain, brand, institution_name, institution_address, institution_phone, institution_email, saas_plan, license_expiry, license_status, branches_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$orgId, $subdomain, $brand, $instName, $addr, $phone, $email, $plan, $expiry, db_license_column_value($licStatus), $branchesJson]);
+        $pdo->prepare('INSERT INTO users (id, tenant_id, username, display_name, role, password_hash, branch, active) VALUES (?, ?, ?, ?, "super_admin", ?, ?, 1)')
+            ->execute([$usrId, $orgId, $nazimUser, $nazimName, $hash, $branches[0]]);
+        $pdo->prepare('INSERT INTO shifts (id, tenant_id, name, code, start_time, end_time, grace_minutes, break_minutes, half_day_hours, full_day_hours, branch) VALUES (?, ?, "Morning Shift", "MRN-01", "08:30", "15:30", 10, 30, 3.50, 7.00, ?)')
+            ->execute([$shId, $orgId, $branches[0]]);
+    } else {
+        $store = load_json_store();
+        foreach ($store['tenants'] as $t) {
+            if (strtolower((string)($t['subdomain'] ?? '')) === $subdomain) json_response(['error' => 'Subdomain already registered to another organization.'], 409);
+        }
+        foreach ($store['users'] as $u) {
+            if (strcasecmp($u['username'], $nazimUser) === 0) json_response(['error' => 'Nazim username is already in use.'], 409);
+        }
+        $store['tenants'][] = default_tenant_seed([
+            'id' => $orgId, 'subdomain' => $subdomain, 'brand' => $brand,
+            'institution_name' => $instName, 'institution_address' => $addr,
+            'institution_phone' => $phone, 'institution_email' => $email,
+            'saas_plan' => $plan, 'license_expiry' => $expiry, 'license_status' => $licStatus,
+            'branches' => $branches, 'leave_policy' => $leavePolicy,
+            'billing_hold' => $billingHold, 'nazim_issued_password' => $nazimPass,
+        ]);
+        $store['users'][] = [
+            'id' => $usrId, 'tenant_id' => $orgId, 'username' => $nazimUser,
+            'display_name' => $nazimName, 'role' => 'super_admin',
+            'password_hash' => $hash, 'issued_password' => $nazimPass, 'branch' => $branches[0], 'active' => 1,
+        ];
+        $store['shifts'][] = [
+            'id' => $shId, 'tenant_id' => $orgId, 'name' => 'Morning Shift', 'code' => 'MRN-01',
+            'start_time' => '08:30', 'end_time' => '15:30', 'grace_minutes' => 10,
+            'break_minutes' => 30, 'half_day_hours' => 3.5, 'full_day_hours' => 7.0, 'branch' => $branches[0],
+        ];
+        save_json_store($store);
+    }
+    write_audit_log($user['username'], $user['role'], 'ORGANIZATION_CREATED', 'Supreme Vendor', "Created client organization \"{$instName}\" ({$subdomain}, {$plan}) with Nazim \"{$nazimUser}\"", 'Warning');
+    $orgs = build_org_summaries($pdo);
+    $created = null;
+    foreach ($orgs as $o) {
+        if ($o['id'] === $orgId) { $created = $o; break; }
+    }
+    json_response(['organization' => $created]);
+}
+
+if (preg_match('#^organizations/([^/]+)/switch$#', $route, $m) && $method === 'POST') {
+    require_authority($user);
+    if ($user['role'] !== 'vendor') json_response(['error' => 'Only Supreme Vendor Admin can switch organizations.'], 403);
+    $targetId = $m[1];
+    $target = get_tenant_array($pdo, $targetId);
+    if ($target['id'] !== $targetId) json_response(['error' => 'Organization not found.'], 404);
+    update_session_tenant($pdo, $user, $targetId);
+    write_audit_log($user['username'], $user['role'], 'ORGANIZATION_SWITCHED', 'Supreme Vendor', "Switched active workspace to \"{$target['institutionName']}\" ({$targetId})", 'Info');
+    json_response(['ok' => true, 'tenant' => $target]);
+}
+
+if (preg_match('#^organizations/([^/]+)$#', $route, $m) && $method === 'PUT') {
+    require_authority($user);
+    if ($user['role'] !== 'vendor') json_response(['error' => 'Only Supreme Vendor Admin can edit client organizations.'], 403);
+    $targetId = $m[1];
+    $cur = get_tenant_array($pdo, $targetId);
+    if ($cur['id'] !== $targetId) json_response(['error' => 'Organization not found.'], 404);
+    $curMeta = get_tenant_raw_meta($pdo, $targetId);
+
+    $instName  = trim((string)($input['institutionName'] ?? $cur['institutionName'])) ?: $cur['institutionName'];
+    $subdomain = strtolower(trim((string)($input['subdomain'] ?? $cur['subdomain']))) ?: $cur['subdomain'];
+    $brand     = in_array($input['brand'] ?? '', ['TaleemPro', 'EdSof', 'PhilSof'], true) ? $input['brand'] : $cur['brand'];
+    $plan      = in_array($input['saasPlan'] ?? '', ['Basic', 'Standard', 'Advance', 'Premium'], true) ? $input['saasPlan'] : $cur['saasPlan'];
+    $expiry    = trim((string)($input['licenseExpiry'] ?? $cur['licenseExpiry'])) ?: $cur['licenseExpiry'];
+    $licStatus = in_array($input['licenseStatus'] ?? '', ['Active', 'Expiring Soon', 'On Hold', 'Suspended'], true) ? $input['licenseStatus'] : $cur['licenseStatus'];
+    $addr      = array_key_exists('institutionAddress', $input) ? (string)$input['institutionAddress'] : $cur['institutionAddress'];
+    $phone     = array_key_exists('institutionPhone', $input) ? (string)$input['institutionPhone'] : $cur['institutionPhone'];
+    $email     = array_key_exists('institutionEmail', $input) ? (string)$input['institutionEmail'] : $cur['institutionEmail'];
+    $branches  = (isset($input['branches']) && is_array($input['branches']) && count($input['branches']) > 0)
+        ? array_values(array_filter(array_map('trim', $input['branches'])))
+        : $cur['branches'];
+    $leavePolicy = is_array($input['leavePolicy'] ?? null)
+        ? default_leave_policy(array_merge($curMeta['leavePolicy'], $input['leavePolicy']))
+        : $curMeta['leavePolicy'];
+    $billingHold = ($licStatus === 'On Hold');
+    $nextPassRaw = trim((string)($input['nazimNewPassword'] ?? $input['nazimPassword'] ?? ''));
+    $issuedPass = strlen($nextPassRaw) >= 6 ? $nextPassRaw : $curMeta['nazimIssuedPassword'];
+    $branchesJson = encode_tenant_branches_meta($branches, $leavePolicy, $billingHold, $issuedPass);
+
+    if ($pdo) {
+        $chkSub = $pdo->prepare('SELECT id FROM tenants WHERE id <> ? AND LOWER(subdomain) = ? LIMIT 1');
+        $chkSub->execute([$targetId, $subdomain]);
+        if ($chkSub->fetch()) json_response(['error' => 'Subdomain already belongs to another organization.'], 409);
+
+        $pdo->prepare('UPDATE tenants SET institution_name = ?, subdomain = ?, brand = ?, saas_plan = ?, license_expiry = ?, license_status = ?, institution_address = ?, institution_phone = ?, institution_email = ?, branches_json = ? WHERE id = ?')
+            ->execute([$instName, $subdomain, $brand, $plan, $expiry, db_license_column_value($licStatus), $addr, $phone, $email, $branchesJson, $targetId]);
+
+        $nazimStmt = $pdo->prepare('SELECT id FROM users WHERE tenant_id = ? AND role = "super_admin" LIMIT 1');
+        $nazimStmt->execute([$targetId]);
+        $nazimId = $nazimStmt->fetchColumn();
+        if ($nazimId) {
+            if (!empty($input['nazimUsername']) && trim((string)$input['nazimUsername']) !== '') {
+                $nu = trim((string)$input['nazimUsername']);
+                $dup = $pdo->prepare('SELECT id FROM users WHERE id <> ? AND LOWER(username) = LOWER(?) LIMIT 1');
+                $dup->execute([$nazimId, $nu]);
+                if ($dup->fetch()) json_response(['error' => 'Nazim username already exists.'], 409);
+                $pdo->prepare('UPDATE users SET username = ? WHERE id = ?')->execute([$nu, $nazimId]);
+            }
+            if (!empty($input['nazimDisplayName']) && trim((string)$input['nazimDisplayName']) !== '') {
+                $pdo->prepare('UPDATE users SET display_name = ? WHERE id = ?')->execute([trim((string)$input['nazimDisplayName']), $nazimId]);
+            }
+            if (strlen($nextPassRaw) >= 6) {
+                $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([password_hash($nextPassRaw, PASSWORD_BCRYPT), $nazimId]);
+            }
+        }
+    } else {
+        $store = load_json_store();
+        foreach ($store['tenants'] as $t) {
+            if (($t['id'] ?? '') !== $targetId && strtolower((string)($t['subdomain'] ?? '')) === $subdomain) {
+                json_response(['error' => 'Subdomain already belongs to another organization.'], 409);
+            }
+        }
+        foreach ($store['tenants'] as &$t) {
+            if (($t['id'] ?? '') === $targetId) {
+                $t['institution_name'] = $instName;
+                $t['subdomain'] = $subdomain;
+                $t['brand'] = $brand;
+                $t['saas_plan'] = $plan;
+                $t['license_expiry'] = $expiry;
+                $t['license_status'] = $licStatus;
+                $t['institution_address'] = $addr;
+                $t['institution_phone'] = $phone;
+                $t['institution_email'] = $email;
+                $t['branches'] = $branches;
+                $t['leave_policy'] = $leavePolicy;
+                $t['billing_hold'] = $billingHold;
+                $t['nazim_issued_password'] = $issuedPass;
+                if ($targetId === 'tenant-1') $store['tenant'] = $t;
+                break;
+            }
+        }
+        unset($t);
+        foreach ($store['users'] as &$su) {
+            if (($su['tenant_id'] ?? $su['tenantId'] ?? 'tenant-1') === $targetId && ($su['role'] ?? '') === 'super_admin') {
+                if (!empty($input['nazimUsername'])) $su['username'] = trim((string)$input['nazimUsername']);
+                if (!empty($input['nazimDisplayName'])) $su['display_name'] = trim((string)$input['nazimDisplayName']);
+                if (strlen($nextPassRaw) >= 6) {
+                    $su['password_hash'] = password_hash($nextPassRaw, PASSWORD_BCRYPT);
+                    $su['issued_password'] = $nextPassRaw;
+                }
+            }
+        }
+        unset($su);
+        save_json_store($store);
+    }
+
+    write_audit_log($user['username'], $user['role'], 'ORGANIZATION_UPDATED', 'Supreme Vendor', "Updated organization \"{$instName}\" ({$subdomain}, {$plan}, {$licStatus})", 'Warning');
+    $orgs = build_org_summaries($pdo);
+    $updatedOrg = null;
+    foreach ($orgs as $o) {
+        if ($o['id'] === $targetId) { $updatedOrg = $o; break; }
+    }
+    json_response(['organization' => $updatedOrg, 'tenant' => get_tenant_array($pdo, $targetId)]);
+}
+
+if (preg_match('#^organizations/([^/]+)$#', $route, $m) && $method === 'DELETE') {
+    require_authority($user);
+    if ($user['role'] !== 'vendor') json_response(['error' => 'Only Supreme Vendor Admin can delete organizations.'], 403);
+    $targetId = $m[1];
+    if ($targetId === 'tenant-1') json_response(['error' => 'Primary platform organization cannot be deleted.'], 400);
+
+    if ($pdo) {
+        $pdo->prepare('DELETE FROM payroll_runs WHERE tenant_id = ?')->execute([$targetId]);
+        $pdo->prepare('DELETE FROM leave_requests WHERE tenant_id = ?')->execute([$targetId]);
+        $pdo->prepare('DELETE FROM work_reports WHERE tenant_id = ?')->execute([$targetId]);
+        $pdo->prepare('DELETE FROM tenants WHERE id = ?')->execute([$targetId]);
+    } else {
+        $store = load_json_store();
+        $store['tenants'] = array_values(array_filter($store['tenants'], static fn($t) => ($t['id'] ?? '') !== $targetId));
+        foreach (['users', 'shifts', 'employees', 'devices', 'attendance', 'corrections', 'leaves', 'work_reports', 'payroll_runs'] as $bucket) {
+            $store[$bucket] = array_values(array_filter($store[$bucket], static fn($rec) => ($rec['tenant_id'] ?? $rec['tenantId'] ?? 'tenant-1') !== $targetId));
+        }
+        save_json_store($store);
+    }
+    if ($activeTenantId === $targetId) {
+        update_session_tenant($pdo, $user, 'tenant-1');
+    }
+    write_audit_log($user['username'], $user['role'], 'ORGANIZATION_DELETED', 'Supreme Vendor', "Deleted client organization ({$targetId})", 'Critical');
+    json_response(['ok' => true]);
+}
+
+// =========================================================================
+// SUPREME VENDOR: PUT /api/tenant (Active Tenant)
 // =========================================================================
 if ($route === 'tenant' && $method === 'PUT') {
     require_authority($user);
     if ($user['role'] !== 'vendor') {
         json_response(['error' => 'Only Supreme Vendor Admin can modify licensing & SaaS plans.'], 403);
     }
+    $cur = get_tenant_array($pdo, $activeTenantId);
+    $curMeta = get_tenant_raw_meta($pdo, $activeTenantId);
+    $instName  = trim((string)($input['institutionName'] ?? $cur['institutionName'])) ?: $cur['institutionName'];
+    $subdomain = strtolower(trim((string)($input['subdomain'] ?? $cur['subdomain']))) ?: $cur['subdomain'];
+    $brand     = in_array($input['brand'] ?? '', ['TaleemPro', 'EdSof', 'PhilSof'], true) ? $input['brand'] : $cur['brand'];
+    $plan      = in_array($input['saasPlan'] ?? '', ['Basic', 'Standard', 'Advance', 'Premium'], true) ? $input['saasPlan'] : $cur['saasPlan'];
+    $expiry    = trim((string)($input['licenseExpiry'] ?? $cur['licenseExpiry'])) ?: $cur['licenseExpiry'];
+    $licStatus = in_array($input['licenseStatus'] ?? '', ['Active', 'Expiring Soon', 'On Hold', 'Suspended'], true) ? $input['licenseStatus'] : $cur['licenseStatus'];
+    $addr      = array_key_exists('institutionAddress', $input) ? (string)$input['institutionAddress'] : $cur['institutionAddress'];
+    $phone     = array_key_exists('institutionPhone', $input) ? (string)$input['institutionPhone'] : $cur['institutionPhone'];
+    $email     = array_key_exists('institutionEmail', $input) ? (string)$input['institutionEmail'] : $cur['institutionEmail'];
+    $branches  = (isset($input['branches']) && is_array($input['branches']) && count($input['branches']) > 0)
+        ? array_values(array_filter(array_map('trim', $input['branches'])))
+        : $cur['branches'];
+    $leavePolicy = is_array($input['leavePolicy'] ?? null)
+        ? default_leave_policy(array_merge($curMeta['leavePolicy'], $input['leavePolicy']))
+        : $curMeta['leavePolicy'];
+    $billingHold = ($licStatus === 'On Hold');
+    $nextPassRaw = trim((string)($input['nazimNewPassword'] ?? $input['nazimPassword'] ?? ''));
+    $issuedPass = strlen($nextPassRaw) >= 6 ? $nextPassRaw : $curMeta['nazimIssuedPassword'];
+    $branchesJson = encode_tenant_branches_meta($branches, $leavePolicy, $billingHold, $issuedPass);
+
     if ($pdo) {
-        $pdo->prepare('UPDATE tenants SET brand = COALESCE(?, brand), saas_plan = COALESCE(?, saas_plan), subdomain = COALESCE(?, subdomain), license_expiry = COALESCE(?, license_expiry), license_status = COALESCE(?, license_status) WHERE id = "tenant-1"')
-            ->execute([$input['brand'] ?? null, $input['saasPlan'] ?? null, $input['subdomain'] ?? null, $input['licenseExpiry'] ?? null, $input['licenseStatus'] ?? null]);
+        $pdo->prepare('UPDATE tenants SET institution_name = ?, brand = ?, saas_plan = ?, subdomain = ?, license_expiry = ?, license_status = ?, institution_address = ?, institution_phone = ?, institution_email = ?, branches_json = ? WHERE id = ?')
+            ->execute([$instName, $brand, $plan, $subdomain, $expiry, db_license_column_value($licStatus), $addr, $phone, $email, $branchesJson, $activeTenantId]);
         if (!empty($input['nazimUsername']) && trim((string)$input['nazimUsername']) !== '') {
-            $pdo->prepare('UPDATE users SET username = ? WHERE role = "super_admin"')->execute([trim((string)$input['nazimUsername'])]);
+            $pdo->prepare('UPDATE users SET username = ? WHERE tenant_id = ? AND role = "super_admin"')->execute([trim((string)$input['nazimUsername']), $activeTenantId]);
         }
         if (!empty($input['nazimDisplayName']) && trim((string)$input['nazimDisplayName']) !== '') {
-            $pdo->prepare('UPDATE users SET display_name = ? WHERE role = "super_admin"')->execute([trim((string)$input['nazimDisplayName'])]);
+            $pdo->prepare('UPDATE users SET display_name = ? WHERE tenant_id = ? AND role = "super_admin"')->execute([trim((string)$input['nazimDisplayName']), $activeTenantId]);
         }
-        if (!empty($input['nazimNewPassword']) && strlen(trim((string)$input['nazimNewPassword'])) >= 6) {
-            $pdo->prepare('UPDATE users SET password_hash = ? WHERE role = "super_admin"')
-                ->execute([password_hash(trim((string)$input['nazimNewPassword']), PASSWORD_BCRYPT)]);
+        if (strlen($nextPassRaw) >= 6) {
+            $pdo->prepare('UPDATE users SET password_hash = ? WHERE tenant_id = ? AND role = "super_admin"')
+                ->execute([password_hash($nextPassRaw, PASSWORD_BCRYPT), $activeTenantId]);
         }
     } else {
         $store = load_json_store();
-        foreach (['brand' => 'brand', 'saasPlan' => 'saas_plan', 'subdomain' => 'subdomain', 'licenseExpiry' => 'license_expiry', 'licenseStatus' => 'license_status'] as $inKey => $dbKey) {
-            if (!empty($input[$inKey])) $store['tenant'][$dbKey] = $input[$inKey];
+        foreach ($store['tenants'] as &$t) {
+            if (($t['id'] ?? '') === $activeTenantId) {
+                $t['institution_name'] = $instName;
+                $t['brand'] = $brand;
+                $t['saas_plan'] = $plan;
+                $t['subdomain'] = $subdomain;
+                $t['license_expiry'] = $expiry;
+                $t['license_status'] = $licStatus;
+                $t['institution_address'] = $addr;
+                $t['institution_phone'] = $phone;
+                $t['institution_email'] = $email;
+                $t['branches'] = $branches;
+                $t['leave_policy'] = $leavePolicy;
+                $t['billing_hold'] = $billingHold;
+                $t['nazim_issued_password'] = $issuedPass;
+                if ($activeTenantId === 'tenant-1') $store['tenant'] = $t;
+                break;
+            }
         }
+        unset($t);
         foreach ($store['users'] as &$su) {
-            if ($su['role'] === 'super_admin') {
+            if (($su['tenant_id'] ?? $su['tenantId'] ?? 'tenant-1') === $activeTenantId && ($su['role'] ?? '') === 'super_admin') {
                 if (!empty($input['nazimUsername'])) $su['username'] = trim((string)$input['nazimUsername']);
                 if (!empty($input['nazimDisplayName'])) $su['display_name'] = trim((string)$input['nazimDisplayName']);
-                if (!empty($input['nazimNewPassword']) && strlen(trim((string)$input['nazimNewPassword'])) >= 6) {
-                    $su['password_hash'] = password_hash(trim((string)$input['nazimNewPassword']), PASSWORD_BCRYPT);
+                if (strlen($nextPassRaw) >= 6) {
+                    $su['password_hash'] = password_hash($nextPassRaw, PASSWORD_BCRYPT);
+                    $su['issued_password'] = $nextPassRaw;
                 }
             }
         }
+        unset($su);
         save_json_store($store);
     }
-    $t = get_tenant_array($pdo);
-    write_audit_log($user['username'], $user['role'], 'TENANT_PLAN_UPDATED', 'Supreme Vendor', "Plan={$t['saasPlan']}, Brand={$t['brand']}, Subdomain={$t['subdomain']}", 'Warning');
+    $t = get_tenant_array($pdo, $activeTenantId);
+    write_audit_log($user['username'], $user['role'], 'TENANT_PLAN_UPDATED', 'Supreme Vendor', "Org={$t['institutionName']}, Plan={$t['saasPlan']}, Brand={$t['brand']}, Subdomain={$t['subdomain']}", 'Warning');
     json_response(['tenant' => $t, 'capabilities' => build_capabilities($t['saasPlan'])]);
 }
 
@@ -880,20 +1654,26 @@ if ($route === 'settings' && $method === 'PUT') {
     if ($user['role'] !== 'vendor' && $user['role'] !== 'super_admin') {
         json_response(['error' => 'Super Admin (Nazim) privileges required.'], 403);
     }
-    $cur = get_tenant_array($pdo);
+    $cur = get_tenant_array($pdo, $activeTenantId);
+    $curMeta = get_tenant_raw_meta($pdo, $activeTenantId);
     $instName  = $input['institutionName'] ?? $cur['institutionName'];
     $instAddr  = $input['institutionAddress'] ?? $cur['institutionAddress'];
     $instPhone = $input['institutionPhone'] ?? $cur['institutionPhone'];
     $instEmail = $input['institutionEmail'] ?? $cur['institutionEmail'];
     $branches  = (isset($input['branches']) && is_array($input['branches'])) ? array_values(array_filter(array_map('trim', $input['branches']))) : $cur['branches'];
+    if (count($branches) === 0) $branches = $cur['branches'];
+    $leavePolicy = is_array($input['leavePolicy'] ?? null)
+        ? default_leave_policy(array_merge($curMeta['leavePolicy'], $input['leavePolicy']))
+        : $curMeta['leavePolicy'];
+    $branchesJson = encode_tenant_branches_meta($branches, $leavePolicy, $curMeta['billingHold'], $curMeta['nazimIssuedPassword']);
     $geo       = array_merge($cur['geofence'], is_array($input['geofence'] ?? null) ? $input['geofence'] : []);
     $rules     = array_merge($cur['payrollRules'], is_array($input['payrollRules'] ?? null) ? $input['payrollRules'] : []);
     $wa        = isset($input['whatsappEnabled']) ? (bool)$input['whatsappEnabled'] : $cur['whatsappEnabled'];
 
     if ($pdo) {
-        $pdo->prepare('UPDATE tenants SET institution_name = ?, institution_address = ?, institution_phone = ?, institution_email = ?, branches_json = ?, geofence_enabled = ?, geofence_lat = ?, geofence_lng = ?, geofence_radius_m = ?, geofence_label = ?, pf_enabled = ?, pf_percent = ?, esic_enabled = ?, esic_percent = ?, esic_ceiling = ?, pt_enabled = ?, pt_amount = ?, tds_enabled = ?, tds_percent = ?, late_grace_minutes = ?, late_fine_per_min = ?, overtime_multiplier = ?, working_days_month = ?, whatsapp_enabled = ? WHERE id = "tenant-1"')
+        $pdo->prepare('UPDATE tenants SET institution_name = ?, institution_address = ?, institution_phone = ?, institution_email = ?, branches_json = ?, geofence_enabled = ?, geofence_lat = ?, geofence_lng = ?, geofence_radius_m = ?, geofence_label = ?, pf_enabled = ?, pf_percent = ?, esic_enabled = ?, esic_percent = ?, esic_ceiling = ?, pt_enabled = ?, pt_amount = ?, tds_enabled = ?, tds_percent = ?, late_grace_minutes = ?, late_fine_per_min = ?, overtime_multiplier = ?, working_days_month = ?, whatsapp_enabled = ? WHERE id = ?')
             ->execute([
-                $instName, $instAddr, $instPhone, $instEmail, json_encode($branches),
+                $instName, $instAddr, $instPhone, $instEmail, $branchesJson,
                 !empty($geo['enabled']) ? 1 : 0, (float)$geo['latitude'], (float)$geo['longitude'], (int)$geo['radiusMeters'], (string)($geo['label'] ?? 'Main Campus'),
                 !empty($rules['pfEnabled']) ? 1 : 0, (float)$rules['pfEmployeePercent'],
                 !empty($rules['esicEnabled']) ? 1 : 0, (float)$rules['esicPercent'], (int)$rules['esicWageCeiling'],
@@ -901,39 +1681,47 @@ if ($route === 'settings' && $method === 'PUT') {
                 !empty($rules['tdsEnabled']) ? 1 : 0, (float)$rules['tdsPercent'],
                 (int)($rules['lateGraceMinutes'] ?? 10), (float)$rules['lateFinePerMinute'],
                 (float)$rules['overtimeRateMultiplier'], (int)$rules['workingDaysPerMonth'],
-                $wa ? 1 : 0,
+                $wa ? 1 : 0, $activeTenantId,
             ]);
     } else {
         $store = load_json_store();
-        $store['tenant']['institution_name'] = $instName;
-        $store['tenant']['institution_address'] = $instAddr;
-        $store['tenant']['institution_phone'] = $instPhone;
-        $store['tenant']['institution_email'] = $instEmail;
-        $store['tenant']['branches'] = $branches;
-        $store['tenant']['geofence_enabled'] = !empty($geo['enabled']) ? 1 : 0;
-        $store['tenant']['geofence_lat'] = (float)$geo['latitude'];
-        $store['tenant']['geofence_lng'] = (float)$geo['longitude'];
-        $store['tenant']['geofence_radius_m'] = (int)$geo['radiusMeters'];
-        $store['tenant']['geofence_label'] = (string)($geo['label'] ?? 'Main Campus');
-        $store['tenant']['pf_enabled'] = !empty($rules['pfEnabled']);
-        $store['tenant']['pf_percent'] = (float)$rules['pfEmployeePercent'];
-        $store['tenant']['esic_enabled'] = !empty($rules['esicEnabled']);
-        $store['tenant']['esic_percent'] = (float)$rules['esicPercent'];
-        $store['tenant']['esic_ceiling'] = (int)$rules['esicWageCeiling'];
-        $store['tenant']['pt_enabled'] = !empty($rules['professionalTaxEnabled']);
-        $store['tenant']['pt_amount'] = (int)$rules['professionalTaxAmount'];
-        $store['tenant']['tds_enabled'] = !empty($rules['tdsEnabled']);
-        $store['tenant']['tds_percent'] = (float)$rules['tdsPercent'];
-        $store['tenant']['late_grace_minutes'] = (int)($rules['lateGraceMinutes'] ?? 10);
-        $store['tenant']['late_fine_per_min'] = (float)$rules['lateFinePerMinute'];
-        $store['tenant']['overtime_multiplier'] = (float)$rules['overtimeRateMultiplier'];
-        $store['tenant']['working_days_month'] = (int)$rules['workingDaysPerMonth'];
-        $store['tenant']['whatsapp_enabled'] = $wa;
+        foreach ($store['tenants'] as &$t) {
+            if (($t['id'] ?? '') === $activeTenantId) {
+                $t['institution_name'] = $instName;
+                $t['institution_address'] = $instAddr;
+                $t['institution_phone'] = $instPhone;
+                $t['institution_email'] = $instEmail;
+                $t['branches'] = $branches;
+                $t['leave_policy'] = $leavePolicy;
+                $t['geofence_enabled'] = !empty($geo['enabled']) ? 1 : 0;
+                $t['geofence_lat'] = (float)$geo['latitude'];
+                $t['geofence_lng'] = (float)$geo['longitude'];
+                $t['geofence_radius_m'] = (int)$geo['radiusMeters'];
+                $t['geofence_label'] = (string)($geo['label'] ?? 'Main Campus');
+                $t['pf_enabled'] = !empty($rules['pfEnabled']);
+                $t['pf_percent'] = (float)$rules['pfEmployeePercent'];
+                $t['esic_enabled'] = !empty($rules['esicEnabled']);
+                $t['esic_percent'] = (float)$rules['esicPercent'];
+                $t['esic_ceiling'] = (int)$rules['esicWageCeiling'];
+                $t['pt_enabled'] = !empty($rules['professionalTaxEnabled']);
+                $t['pt_amount'] = (int)$rules['professionalTaxAmount'];
+                $t['tds_enabled'] = !empty($rules['tdsEnabled']);
+                $t['tds_percent'] = (float)$rules['tdsPercent'];
+                $t['late_grace_minutes'] = (int)($rules['lateGraceMinutes'] ?? 10);
+                $t['late_fine_per_min'] = (float)$rules['lateFinePerMinute'];
+                $t['overtime_multiplier'] = (float)$rules['overtimeRateMultiplier'];
+                $t['working_days_month'] = (int)$rules['workingDaysPerMonth'];
+                $t['whatsapp_enabled'] = $wa;
+                if ($activeTenantId === 'tenant-1') $store['tenant'] = $t;
+                break;
+            }
+        }
+        unset($t);
         save_json_store($store);
     }
 
-    write_audit_log($user['username'], $user['role'], 'INSTITUTION_RULES_UPDATED', 'Settings', 'Updated institution profile, statutory payroll percentages, or GPS geofence rules.', 'Info');
-    json_response(['tenant' => get_tenant_array($pdo)]);
+    write_audit_log($user['username'], $user['role'], 'INSTITUTION_RULES_UPDATED', 'Settings', 'Updated institution profile, leave policy, statutory payroll percentages, or GPS geofence rules.', 'Info');
+    json_response(['tenant' => get_tenant_array($pdo, $activeTenantId)]);
 }
 
 // =========================================================================
@@ -959,14 +1747,14 @@ if ($route === 'staff-accounts' && $method === 'POST') {
         $chk = $pdo->prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1');
         $chk->execute([$uname]);
         if ($chk->fetch()) json_response(['error' => 'Username already exists.'], 409);
-        $pdo->prepare('INSERT INTO users (id, tenant_id, username, display_name, role, password_hash, branch, active) VALUES (?, "tenant-1", ?, ?, ?, ?, ?, 1)')
-            ->execute([$newId, $uname, $dname, $role, $hash, $branch]);
+        $pdo->prepare('INSERT INTO users (id, tenant_id, username, display_name, role, password_hash, branch, active) VALUES (?, ?, ?, ?, ?, ?, ?, 1)')
+            ->execute([$newId, $activeTenantId, $uname, $dname, $role, $hash, $branch]);
     } else {
         $store = load_json_store();
         foreach ($store['users'] as $u) {
             if (strcasecmp($u['username'], $uname) === 0) json_response(['error' => 'Username already exists.'], 409);
         }
-        $store['users'][] = ['id' => $newId, 'username' => $uname, 'display_name' => $dname, 'role' => $role, 'password_hash' => $hash, 'branch' => $branch, 'active' => 1];
+        $store['users'][] = ['id' => $newId, 'tenant_id' => $activeTenantId, 'username' => $uname, 'display_name' => $dname, 'role' => $role, 'password_hash' => $hash, 'branch' => $branch, 'active' => 1];
         save_json_store($store);
     }
     write_audit_log($user['username'], $user['role'], 'STAFF_ACCOUNT_CREATED', 'Settings', "Created {$role} account \"{$uname}\"", 'Warning');
@@ -980,13 +1768,18 @@ if (preg_match('#^staff-accounts/([^/]+)$#', $route, $m) && $method === 'PUT') {
     }
     $targetId = $m[1];
     if ($pdo) {
-        $st = $pdo->prepare('SELECT * FROM users WHERE id = ? LIMIT 1');
-        $st->execute([$targetId]);
+        $st = $pdo->prepare('SELECT * FROM users WHERE id = ? AND tenant_id = ? LIMIT 1');
+        $st->execute([$targetId, $activeTenantId]);
         $target = $st->fetch();
         if (!$target || $target['role'] === 'vendor') json_response(['error' => 'Account not found.'], 404);
-        if (isset($input['active'])) {
-            $pdo->prepare('UPDATE users SET active = ? WHERE id = ?')->execute([!empty($input['active']) ? 1 : 0, $targetId]);
-        }
+
+        $dname  = !empty($input['displayName']) && trim((string)$input['displayName']) !== '' ? trim((string)$input['displayName']) : $target['display_name'];
+        $branch = !empty($input['branch']) && trim((string)$input['branch']) !== '' ? trim((string)$input['branch']) : $target['branch'];
+        $role   = ($target['role'] !== 'super_admin' && in_array($input['role'] ?? '', ['admin', 'manager'], true)) ? $input['role'] : $target['role'];
+        $active = isset($input['active']) ? (!empty($input['active']) ? 1 : 0) : (int)$target['active'];
+
+        $pdo->prepare('UPDATE users SET display_name = ?, branch = ?, role = ?, active = ? WHERE id = ?')
+            ->execute([$dname, $branch, $role, $active, $targetId]);
         if (!empty($input['newPassword']) && strlen(trim((string)$input['newPassword'])) >= 6) {
             $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([password_hash(trim((string)$input['newPassword']), PASSWORD_BCRYPT), $targetId]);
         }
@@ -995,8 +1788,11 @@ if (preg_match('#^staff-accounts/([^/]+)$#', $route, $m) && $method === 'PUT') {
         $store = load_json_store();
         $uname = '';
         foreach ($store['users'] as &$u) {
-            if ($u['id'] === $targetId && $u['role'] !== 'vendor') {
+            if ($u['id'] === $targetId && ($u['tenant_id'] ?? $u['tenantId'] ?? 'tenant-1') === $activeTenantId && $u['role'] !== 'vendor') {
                 if (isset($input['active'])) $u['active'] = !empty($input['active']) ? 1 : 0;
+                if (!empty($input['displayName'])) $u['display_name'] = trim((string)$input['displayName']);
+                if (!empty($input['branch'])) $u['branch'] = trim((string)$input['branch']);
+                if ($u['role'] !== 'super_admin' && in_array($input['role'] ?? '', ['admin', 'manager'], true)) $u['role'] = $input['role'];
                 if (!empty($input['newPassword']) && strlen(trim((string)$input['newPassword'])) >= 6) {
                     $u['password_hash'] = password_hash(trim((string)$input['newPassword']), PASSWORD_BCRYPT);
                 }
@@ -1004,6 +1800,7 @@ if (preg_match('#^staff-accounts/([^/]+)$#', $route, $m) && $method === 'PUT') {
                 break;
             }
         }
+        unset($u);
         if ($uname === '') json_response(['error' => 'Account not found.'], 404);
         save_json_store($store);
     }
@@ -1021,42 +1818,48 @@ if ($route === 'employees' && $method === 'POST') {
     if ($empCode === '' || $name === '') {
         json_response(['error' => 'Employee ID and Name are required.'], 400);
     }
-    $id          = 'emp-' . bin2hex(random_bytes(3));
-    $guardian    = trim((string)($input['guardianName'] ?? ''));
-    $gender      = in_array($input['gender'] ?? '', ['Male', 'Female', 'Other'], true) ? $input['gender'] : 'Male';
-    $phone       = trim((string)($input['phone'] ?? ''));
-    $email       = trim((string)($input['email'] ?? ''));
-    $dept        = trim((string)($input['department'] ?? 'General')) ?: 'General';
-    $desig       = trim((string)($input['designation'] ?? 'Staff')) ?: 'Staff';
-    $branch      = trim((string)($input['branch'] ?? 'Main Campus')) ?: 'Main Campus';
-    $shiftId     = trim((string)($input['shiftId'] ?? 'shift-morning')) ?: 'shift-morning';
-    $salary      = (float)($input['monthlySalary'] ?? 20000);
-    $bioId       = trim((string)($input['biometricId'] ?? ''));
-    $bank        = trim((string)($input['bankName'] ?? ''));
-    $accNo       = trim((string)($input['accountNo'] ?? ''));
-    $ifsc        = strtoupper(trim((string)($input['ifsc'] ?? '')));
-    $pan         = strtoupper(trim((string)($input['pan'] ?? '')));
-    $uan         = trim((string)($input['uan'] ?? ''));
-    $ay          = trim((string)($input['academicYear'] ?? '2026-2027')) ?: '2026-2027';
-    $status      = ($input['status'] ?? 'Active') === 'Inactive' ? 'Inactive' : 'Active';
-    $joined      = trim((string)($input['joinedDate'] ?? gmdate('Y-m-d'))) ?: gmdate('Y-m-d');
-    $pin         = trim((string)($input['portalPin'] ?? ($phone !== '' ? substr($phone, -4) : '1234')));
-    $pinHash     = password_hash($pin, PASSWORD_BCRYPT);
+    $id       = 'emp-' . bin2hex(random_bytes(3));
+    $guardian = trim((string)($input['guardianName'] ?? ''));
+    $gender   = in_array($input['gender'] ?? '', ['Male', 'Female', 'Other'], true) ? $input['gender'] : 'Male';
+    $phone    = trim((string)($input['phone'] ?? ''));
+    $email    = trim((string)($input['email'] ?? ''));
+    $dept     = trim((string)($input['department'] ?? 'General')) ?: 'General';
+    $desig    = trim((string)($input['designation'] ?? 'Staff')) ?: 'Staff';
+    $branch   = trim((string)($input['branch'] ?? 'Main Campus')) ?: 'Main Campus';
+    $shiftId  = trim((string)($input['shiftId'] ?? 'shift-morning')) ?: 'shift-morning';
+    $salary   = (float)($input['monthlySalary'] ?? 20000);
+    $bioId    = trim((string)($input['biometricId'] ?? ''));
+    $bank     = trim((string)($input['bankName'] ?? ''));
+    $accNo    = trim((string)($input['accountNo'] ?? ''));
+    $ifsc     = strtoupper(trim((string)($input['ifsc'] ?? '')));
+    $pan      = strtoupper(trim((string)($input['pan'] ?? '')));
+    $uan      = trim((string)($input['uan'] ?? ''));
+    $ay       = trim((string)($input['academicYear'] ?? '2026-2027')) ?: '2026-2027';
+    $status   = ($input['status'] ?? 'Active') === 'Inactive' ? 'Inactive' : 'Active';
+    $joined   = trim((string)($input['joinedDate'] ?? gmdate('Y-m-d'))) ?: gmdate('Y-m-d');
+    $pin      = trim((string)($input['portalPin'] ?? ($phone !== '' ? substr($phone, -4) : '1234')));
+    $pinHash  = password_hash($pin, PASSWORD_BCRYPT);
 
     if ($pdo) {
-        $chk = $pdo->prepare('SELECT id FROM employees WHERE UPPER(employee_id) = ? LIMIT 1');
-        $chk->execute([$empCode]);
+        $chk = $pdo->prepare('SELECT id FROM employees WHERE tenant_id = ? AND UPPER(employee_id) = ? LIMIT 1');
+        $chk->execute([$activeTenantId, $empCode]);
         if ($chk->fetch()) json_response(['error' => 'Employee ID already exists.'], 409);
 
-        $pdo->prepare('INSERT INTO employees (id, tenant_id, employee_id, name, guardian_name, gender, phone, email, department, designation, branch, shift_id, monthly_salary, biometric_id, bank_name, account_no, ifsc, pan, uan, academic_year, portal_pin_hash, status, joined_date) VALUES (?, "tenant-1", ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-            ->execute([$id, $empCode, $name, $guardian, $gender, $phone, $email, $dept, $desig, $branch, $shiftId, $salary, $bioId, $bank, $accNo, $ifsc, $pan, $uan, $ay, $pinHash, $status, $joined]);
+        try {
+            $pdo->prepare('INSERT INTO employees (id, tenant_id, employee_id, name, guardian_name, gender, phone, email, department, designation, branch, shift_id, monthly_salary, biometric_id, bank_name, account_no, ifsc, pan, uan, academic_year, portal_pin_hash, status, joined_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$id, $activeTenantId, $empCode, $name, $guardian, $gender, $phone, $email, $dept, $desig, $branch, $shiftId, $salary, $bioId, $bank, $accNo, $ifsc, $pan, $uan, $ay, $pinHash, $status, $joined]);
+        } catch (Throwable $e) {
+            json_response(['error' => 'Employee ID must be unique in database (' . $e->getMessage() . ').'], 409);
+        }
     } else {
         $store = load_json_store();
         foreach ($store['employees'] as $e) {
-            if (strtoupper($e['employee_id'] ?? $e['employeeId'] ?? '') === $empCode) json_response(['error' => 'Employee ID already exists.'], 409);
+            if (($e['tenant_id'] ?? $e['tenantId'] ?? 'tenant-1') === $activeTenantId && strtoupper($e['employee_id'] ?? $e['employeeId'] ?? '') === $empCode) {
+                json_response(['error' => 'Employee ID already exists.'], 409);
+            }
         }
         $store['employees'][] = [
-            'id' => $id, 'employee_id' => $empCode, 'name' => $name, 'guardian_name' => $guardian, 'gender' => $gender,
+            'id' => $id, 'tenant_id' => $activeTenantId, 'employee_id' => $empCode, 'name' => $name, 'guardian_name' => $guardian, 'gender' => $gender,
             'phone' => $phone, 'email' => $email, 'department' => $dept, 'designation' => $desig, 'branch' => $branch,
             'shift_id' => $shiftId, 'monthly_salary' => $salary, 'biometric_id' => $bioId, 'bank_name' => $bank,
             'account_no' => $accNo, 'ifsc' => $ifsc, 'pan' => $pan, 'uan' => $uan, 'academic_year' => $ay,
@@ -1079,50 +1882,77 @@ if (preg_match('#^employees/([^/]+)$#', $route, $m) && $method === 'PUT') {
     require_authority($user);
     $empUid = $m[1];
     if ($pdo) {
-        $st = $pdo->prepare('SELECT * FROM employees WHERE id = ? LIMIT 1');
-        $st->execute([$empUid]);
+        $st = $pdo->prepare('SELECT * FROM employees WHERE id = ? AND tenant_id = ? LIMIT 1');
+        $st->execute([$empUid, $activeTenantId]);
         $cur = $st->fetch();
         if (!$cur) json_response(['error' => 'Employee not found.'], 404);
-        $pdo->prepare('UPDATE employees SET name = ?, guardian_name = ?, phone = ?, email = ?, department = ?, designation = ?, branch = ?, shift_id = ?, monthly_salary = ?, biometric_id = ?, bank_name = ?, account_no = ?, ifsc = ?, pan = ?, uan = ?, status = ? WHERE id = ?')
+
+        $gender = in_array($input['gender'] ?? '', ['Male', 'Female', 'Other'], true) ? $input['gender'] : $cur['gender'];
+        $status = ($input['status'] ?? $cur['status']) === 'Inactive' ? 'Inactive' : 'Active';
+        $pinHash = !empty($input['portalPin']) && trim((string)$input['portalPin']) !== ''
+            ? password_hash(trim((string)$input['portalPin']), PASSWORD_BCRYPT)
+            : $cur['portal_pin_hash'];
+
+        $pdo->prepare('UPDATE employees SET name = ?, guardian_name = ?, gender = ?, phone = ?, email = ?, department = ?, designation = ?, branch = ?, shift_id = ?, monthly_salary = ?, biometric_id = ?, bank_name = ?, account_no = ?, ifsc = ?, pan = ?, uan = ?, academic_year = ?, portal_pin_hash = ?, status = ? WHERE id = ? AND tenant_id = ?')
             ->execute([
-                $input['name'] ?? $cur['name'], $input['guardianName'] ?? $cur['guardian_name'],
+                $input['name'] ?? $cur['name'], $input['guardianName'] ?? $cur['guardian_name'], $gender,
                 $input['phone'] ?? $cur['phone'], $input['email'] ?? $cur['email'],
                 $input['department'] ?? $cur['department'], $input['designation'] ?? $cur['designation'],
                 $input['branch'] ?? $cur['branch'], $input['shiftId'] ?? $cur['shift_id'],
                 (float)($input['monthlySalary'] ?? $cur['monthly_salary']), $input['biometricId'] ?? $cur['biometric_id'],
                 $input['bankName'] ?? $cur['bank_name'], $input['accountNo'] ?? $cur['account_no'],
                 strtoupper((string)($input['ifsc'] ?? $cur['ifsc'])), strtoupper((string)($input['pan'] ?? $cur['pan'])),
-                $input['uan'] ?? $cur['uan'], $input['status'] ?? $cur['status'], $empUid,
+                $input['uan'] ?? $cur['uan'], $input['academicYear'] ?? $cur['academic_year'],
+                $pinHash, $status, $empUid, $activeTenantId,
             ]);
-        $st->execute([$empUid]);
+        $st->execute([$empUid, $activeTenantId]);
         $updatedRow = $st->fetch();
         write_audit_log($user['username'], $user['role'], 'EMPLOYEE_UPDATED', 'Employees', "Updated employee {$cur['employee_id']}", 'Info');
         json_response(map_employee_row($updatedRow));
     }
-    json_response(['error' => 'Employee not found.'], 404);
+
+    $store = load_json_store();
+    $updated = null;
+    foreach ($store['employees'] as &$e) {
+        if ($e['id'] === $empUid && ($e['tenant_id'] ?? $e['tenantId'] ?? 'tenant-1') === $activeTenantId) {
+            foreach (['name' => 'name', 'guardianName' => 'guardian_name', 'gender' => 'gender', 'phone' => 'phone', 'email' => 'email', 'department' => 'department', 'designation' => 'designation', 'branch' => 'branch', 'shiftId' => 'shift_id', 'biometricId' => 'biometric_id', 'bankName' => 'bank_name', 'accountNo' => 'account_no', 'uan' => 'uan', 'academicYear' => 'academic_year', 'status' => 'status'] as $inK => $dbK) {
+                if (isset($input[$inK])) $e[$dbK] = $input[$inK];
+            }
+            if (isset($input['monthlySalary'])) $e['monthly_salary'] = (float)$input['monthlySalary'];
+            if (isset($input['ifsc'])) $e['ifsc'] = strtoupper((string)$input['ifsc']);
+            if (isset($input['pan'])) $e['pan'] = strtoupper((string)$input['pan']);
+            if (!empty($input['portalPin'])) $e['portal_pin_hash'] = password_hash(trim((string)$input['portalPin']), PASSWORD_BCRYPT);
+            $updated = map_employee_row($e);
+            break;
+        }
+    }
+    unset($e);
+    if (!$updated) json_response(['error' => 'Employee not found.'], 404);
+    save_json_store($store);
+    json_response($updated);
 }
 
 if (preg_match('#^employees/([^/]+)$#', $route, $m) && $method === 'DELETE') {
     require_authority($user);
     $empUid = $m[1];
     if ($pdo) {
-        $st = $pdo->prepare('SELECT employee_id, name FROM employees WHERE id = ? LIMIT 1');
-        $st->execute([$empUid]);
+        $st = $pdo->prepare('SELECT employee_id, name FROM employees WHERE id = ? AND tenant_id = ? LIMIT 1');
+        $st->execute([$empUid, $activeTenantId]);
         $emp = $st->fetch();
         if (!$emp) json_response(['error' => 'Employee not found.'], 404);
-        $pdo->prepare('DELETE FROM employees WHERE id = ?')->execute([$empUid]);
+        $pdo->prepare('DELETE FROM employees WHERE id = ? AND tenant_id = ?')->execute([$empUid, $activeTenantId]);
         write_audit_log($user['username'], $user['role'], 'EMPLOYEE_DELETED', 'Employees', "Removed employee {$emp['employee_id']} ({$emp['name']})", 'Warning');
         json_response(['ok' => true]);
     }
     $store = load_json_store();
-    $store['employees'] = array_values(array_filter($store['employees'], static fn($e) => $e['id'] !== $empUid));
+    $store['employees'] = array_values(array_filter($store['employees'], static fn($e) => !($e['id'] === $empUid && ($e['tenant_id'] ?? $e['tenantId'] ?? 'tenant-1') === $activeTenantId)));
     save_json_store($store);
     json_response(['ok' => true]);
 }
 
 if ($route === 'employees/import-csv' && $method === 'POST') {
     require_authority($user);
-    $tenant = get_tenant_array($pdo);
+    $tenant = get_tenant_array($pdo, $activeTenantId);
     if (plan_rank($tenant['saasPlan']) < 2) {
         json_response(['error' => 'TaleemPro CSV Import requires Standard Plan or higher.'], 403);
     }
@@ -1135,10 +1965,13 @@ if ($route === 'employees/import-csv' && $method === 'POST') {
     $imported = 0;
     $updated  = 0;
     if ($pdo) {
-        $shifts = $pdo->query('SELECT id, name, code FROM shifts')->fetchAll();
-        $chkStmt = $pdo->prepare('SELECT id FROM employees WHERE UPPER(employee_id) = ? LIMIT 1');
-        $insStmt = $pdo->prepare('INSERT INTO employees (id, tenant_id, employee_id, name, guardian_name, gender, phone, email, department, designation, branch, shift_id, monthly_salary, biometric_id, bank_name, account_no, ifsc, pan, uan, academic_year, portal_pin_hash, status, joined_date) VALUES (?, "tenant-1", ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "Active", CURDATE())');
-        $updStmt = $pdo->prepare('UPDATE employees SET name = ?, guardian_name = ?, gender = ?, phone = ?, email = ?, department = ?, designation = ?, shift_id = ?, monthly_salary = ?, biometric_id = ?, bank_name = ?, account_no = ?, ifsc = ?, pan = ?, uan = ?, academic_year = ? WHERE employee_id = ?');
+        $shStmt = $pdo->prepare('SELECT id, name, code FROM shifts WHERE tenant_id = ?');
+        $shStmt->execute([$activeTenantId]);
+        $shifts = $shStmt->fetchAll();
+
+        $chkStmt = $pdo->prepare('SELECT id FROM employees WHERE tenant_id = ? AND UPPER(employee_id) = ? LIMIT 1');
+        $insStmt = $pdo->prepare('INSERT INTO employees (id, tenant_id, employee_id, name, guardian_name, gender, phone, email, department, designation, branch, shift_id, monthly_salary, biometric_id, bank_name, account_no, ifsc, pan, uan, academic_year, portal_pin_hash, status, joined_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "Active", CURDATE())');
+        $updStmt = $pdo->prepare('UPDATE employees SET name = ?, guardian_name = ?, gender = ?, phone = ?, email = ?, department = ?, designation = ?, shift_id = ?, monthly_salary = ?, biometric_id = ?, bank_name = ?, account_no = ?, ifsc = ?, pan = ?, uan = ?, academic_year = ? WHERE tenant_id = ? AND employee_id = ?');
 
         for ($i = 1; $i < count($lines); $i++) {
             $cols = array_map(static fn($c) => unsanitize_csv_val((string)$c), str_getcsv($lines[$i]));
@@ -1154,20 +1987,20 @@ if ($route === 'employees/import-csv' && $method === 'POST') {
             }
             $gender = ($cols[3] ?? '') === 'Female' ? 'Female' : (($cols[3] ?? '') === 'Other' ? 'Other' : 'Male');
             $phone  = trim($cols[4] ?? '');
-            $chkStmt->execute([$empCode]);
+            $chkStmt->execute([$activeTenantId, $empCode]);
             if ($chkStmt->fetch()) {
                 $updStmt->execute([
                     trim($cols[1]), trim($cols[2] ?? ''), $gender, $phone, trim($cols[5] ?? ''),
                     trim($cols[6] ?? 'General'), trim($cols[7] ?? 'Faculty'), $shiftId,
                     (float)($cols[9] ?? 25000), trim($cols[10] ?? ''), trim($cols[11] ?? ''),
                     trim($cols[12] ?? ''), strtoupper(trim($cols[13] ?? '')), strtoupper(trim($cols[14] ?? '')),
-                    trim($cols[15] ?? ''), trim($cols[16] ?? '2026-2027'), $empCode,
+                    trim($cols[15] ?? ''), trim($cols[16] ?? '2026-2027'), $activeTenantId, $empCode,
                 ]);
                 $updated++;
             } else {
                 $pinHash = password_hash(substr($phone !== '' ? $phone : '1234', -4), PASSWORD_BCRYPT);
                 $insStmt->execute([
-                    'emp-' . bin2hex(random_bytes(3)), $empCode, trim($cols[1]), trim($cols[2] ?? ''), $gender, $phone,
+                    'emp-' . bin2hex(random_bytes(3)), $activeTenantId, $empCode, trim($cols[1]), trim($cols[2] ?? ''), $gender, $phone,
                     trim($cols[5] ?? ''), trim($cols[6] ?? 'General'), trim($cols[7] ?? 'Faculty'),
                     $tenant['branches'][0] ?? 'Main Campus', $shiftId, (float)($cols[9] ?? 25000),
                     trim($cols[10] ?? ''), trim($cols[11] ?? ''), trim($cols[12] ?? ''),
@@ -1177,9 +2010,61 @@ if ($route === 'employees/import-csv' && $method === 'POST') {
                 $imported++;
             }
         }
-        $allEmps = array_map('map_employee_row', $pdo->query('SELECT * FROM employees ORDER BY employee_id ASC')->fetchAll());
+        $eList = $pdo->prepare('SELECT * FROM employees WHERE tenant_id = ? ORDER BY employee_id ASC');
+        $eList->execute([$activeTenantId]);
+        $allEmps = array_map('map_employee_row', $eList->fetchAll());
     } else {
-        json_response(['error' => 'Database unavailable'], 503);
+        $store = load_json_store();
+        $tShifts = array_values(array_filter($store['shifts'], static fn($s) => ($s['tenant_id'] ?? $s['tenantId'] ?? 'tenant-1') === $activeTenantId));
+        for ($i = 1; $i < count($lines); $i++) {
+            $cols = array_map(static fn($c) => unsanitize_csv_val((string)$c), str_getcsv($lines[$i]));
+            if (count($cols) < 7 || empty($cols[0]) || empty($cols[1])) continue;
+            $empCode = strtoupper(trim($cols[0]));
+            $shiftId = $tShifts[0]['id'] ?? 'shift-morning';
+            $gender  = ($cols[3] ?? '') === 'Female' ? 'Female' : (($cols[3] ?? '') === 'Other' ? 'Other' : 'Male');
+            $phone   = trim($cols[4] ?? '');
+            $foundIdx = -1;
+            foreach ($store['employees'] as $idx => $ex) {
+                if (($ex['tenant_id'] ?? $ex['tenantId'] ?? 'tenant-1') === $activeTenantId && strtoupper($ex['employee_id'] ?? $ex['employeeId'] ?? '') === $empCode) {
+                    $foundIdx = $idx;
+                    break;
+                }
+            }
+            $rec = [
+                'id' => $foundIdx >= 0 ? $store['employees'][$foundIdx]['id'] : ('emp-' . bin2hex(random_bytes(3))),
+                'tenant_id' => $activeTenantId,
+                'employee_id' => $empCode,
+                'name' => trim($cols[1]),
+                'guardian_name' => trim($cols[2] ?? ''),
+                'gender' => $gender,
+                'phone' => $phone,
+                'email' => trim($cols[5] ?? ''),
+                'department' => trim($cols[6] ?? 'General'),
+                'designation' => trim($cols[7] ?? 'Faculty'),
+                'branch' => $tenant['branches'][0] ?? 'Main Campus',
+                'shift_id' => $shiftId,
+                'monthly_salary' => (float)($cols[9] ?? 25000),
+                'biometric_id' => trim($cols[10] ?? ''),
+                'bank_name' => trim($cols[11] ?? ''),
+                'account_no' => trim($cols[12] ?? ''),
+                'ifsc' => strtoupper(trim($cols[13] ?? '')),
+                'pan' => strtoupper(trim($cols[14] ?? '')),
+                'uan' => trim($cols[15] ?? ''),
+                'academic_year' => trim($cols[16] ?? '2026-2027'),
+                'status' => 'Active',
+                'joined_date' => gmdate('Y-m-d'),
+            ];
+            if ($foundIdx >= 0) {
+                $store['employees'][$foundIdx] = array_merge($store['employees'][$foundIdx], $rec);
+                $updated++;
+            } else {
+                $rec['portal_pin_hash'] = password_hash(substr($phone !== '' ? $phone : '1234', -4), PASSWORD_BCRYPT);
+                $store['employees'][] = $rec;
+                $imported++;
+            }
+        }
+        save_json_store($store);
+        $allEmps = array_map('map_employee_row', array_values(array_filter($store['employees'], static fn($e) => ($e['tenant_id'] ?? $e['tenantId'] ?? 'tenant-1') === $activeTenantId)));
     }
 
     write_audit_log($user['username'], $user['role'], 'TALEEMPRO_CSV_IMPORT', 'Employees', "Imported {$imported} new and updated {$updated} existing staff records via TaleemPro CSV", 'Info');
@@ -1206,24 +2091,72 @@ if ($route === 'shifts' && $method === 'POST') {
     $branch = trim((string)($input['branch'] ?? 'Main Campus')) ?: 'Main Campus';
 
     if ($pdo) {
-        $pdo->prepare('INSERT INTO shifts (id, tenant_id, name, code, start_time, end_time, grace_minutes, break_minutes, half_day_hours, full_day_hours, branch) VALUES (?, "tenant-1", ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-            ->execute([$id, $name, $code, $start, $end, $grace, $break, $half, $full, $branch]);
+        $pdo->prepare('INSERT INTO shifts (id, tenant_id, name, code, start_time, end_time, grace_minutes, break_minutes, half_day_hours, full_day_hours, branch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$id, $activeTenantId, $name, $code, $start, $end, $grace, $break, $half, $full, $branch]);
     } else {
         $store = load_json_store();
-        $store['shifts'][] = ['id' => $id, 'name' => $name, 'code' => $code, 'start_time' => $start, 'end_time' => $end, 'grace_minutes' => $grace, 'break_minutes' => $break, 'half_day_hours' => $half, 'full_day_hours' => $full, 'branch' => $branch];
+        $store['shifts'][] = ['id' => $id, 'tenant_id' => $activeTenantId, 'name' => $name, 'code' => $code, 'start_time' => $start, 'end_time' => $end, 'grace_minutes' => $grace, 'break_minutes' => $break, 'half_day_hours' => $half, 'full_day_hours' => $full, 'branch' => $branch];
         save_json_store($store);
     }
     write_audit_log($user['username'], $user['role'], 'SHIFT_CREATED', 'Shifts', "Created shift {$name} ({$start}-{$end})", 'Info');
     json_response(['id' => $id, 'name' => $name, 'code' => $code, 'startTime' => $start, 'endTime' => $end, 'graceMinutes' => $grace, 'breakMinutes' => $break, 'halfDayHours' => $half, 'fullDayHours' => $full, 'branch' => $branch]);
 }
 
+if (preg_match('#^shifts/([^/]+)$#', $route, $m) && $method === 'PUT') {
+    require_authority($user);
+    $shiftId = $m[1];
+    if ($pdo) {
+        $st = $pdo->prepare('SELECT * FROM shifts WHERE id = ? AND tenant_id = ? LIMIT 1');
+        $st->execute([$shiftId, $activeTenantId]);
+        $cur = $st->fetch();
+        if (!$cur) json_response(['error' => 'Shift not found.'], 404);
+        $pdo->prepare('UPDATE shifts SET name = ?, code = ?, start_time = ?, end_time = ?, grace_minutes = ?, break_minutes = ?, half_day_hours = ?, full_day_hours = ?, branch = ? WHERE id = ? AND tenant_id = ?')
+            ->execute([
+                $input['name'] ?? $cur['name'],
+                $input['code'] ?? $cur['code'],
+                $input['startTime'] ?? $cur['start_time'],
+                $input['endTime'] ?? $cur['end_time'],
+                (int)($input['graceMinutes'] ?? $cur['grace_minutes']),
+                (int)($input['breakMinutes'] ?? $cur['break_minutes']),
+                (float)($input['halfDayHours'] ?? $cur['half_day_hours']),
+                (float)($input['fullDayHours'] ?? $cur['full_day_hours']),
+                $input['branch'] ?? $cur['branch'],
+                $shiftId, $activeTenantId,
+            ]);
+        $st->execute([$shiftId, $activeTenantId]);
+        write_audit_log($user['username'], $user['role'], 'SHIFT_UPDATED', 'Shifts', "Updated shift {$shiftId}", 'Info');
+        json_response(map_shift_row($st->fetch()));
+    }
+    $store = load_json_store();
+    $updated = null;
+    foreach ($store['shifts'] as &$s) {
+        if ($s['id'] === $shiftId && ($s['tenant_id'] ?? $s['tenantId'] ?? 'tenant-1') === $activeTenantId) {
+            if (isset($input['name'])) $s['name'] = trim((string)$input['name']);
+            if (isset($input['code'])) $s['code'] = trim((string)$input['code']);
+            if (isset($input['startTime'])) $s['start_time'] = $input['startTime'];
+            if (isset($input['endTime'])) $s['end_time'] = $input['endTime'];
+            if (isset($input['graceMinutes'])) $s['grace_minutes'] = (int)$input['graceMinutes'];
+            if (isset($input['breakMinutes'])) $s['break_minutes'] = (int)$input['breakMinutes'];
+            if (isset($input['halfDayHours'])) $s['half_day_hours'] = (float)$input['halfDayHours'];
+            if (isset($input['fullDayHours'])) $s['full_day_hours'] = (float)$input['fullDayHours'];
+            if (isset($input['branch'])) $s['branch'] = $input['branch'];
+            $updated = map_shift_row($s);
+            break;
+        }
+    }
+    unset($s);
+    if (!$updated) json_response(['error' => 'Shift not found.'], 404);
+    save_json_store($store);
+    json_response($updated);
+}
+
 if (preg_match('#^shifts/([^/]+)$#', $route, $m) && $method === 'DELETE') {
     require_authority($user);
     if ($pdo) {
-        $pdo->prepare('DELETE FROM shifts WHERE id = ?')->execute([$m[1]]);
+        $pdo->prepare('DELETE FROM shifts WHERE id = ? AND tenant_id = ?')->execute([$m[1], $activeTenantId]);
     } else {
         $store = load_json_store();
-        $store['shifts'] = array_values(array_filter($store['shifts'], static fn($s) => $s['id'] !== $m[1]));
+        $store['shifts'] = array_values(array_filter($store['shifts'], static fn($s) => !($s['id'] === $m[1] && ($s['tenant_id'] ?? $s['tenantId'] ?? 'tenant-1') === $activeTenantId)));
         save_json_store($store);
     }
     json_response(['ok' => true]);
@@ -1241,8 +2174,8 @@ if ($route === 'attendance/manual' && $method === 'POST') {
     $statusIn = $input['status'] ?? null;
 
     if ($pdo) {
-        $empStmt = $pdo->prepare('SELECT * FROM employees WHERE UPPER(employee_id) = ? LIMIT 1');
-        $empStmt->execute([$empId]);
+        $empStmt = $pdo->prepare('SELECT * FROM employees WHERE tenant_id = ? AND UPPER(employee_id) = ? LIMIT 1');
+        $empStmt->execute([$activeTenantId, $empId]);
         $emp = $empStmt->fetch();
         if (!$emp) json_response(['error' => 'Employee not found.'], 404);
 
@@ -1260,8 +2193,8 @@ if ($route === 'attendance/manual' && $method === 'POST') {
         $lateM = $isOff ? 0 : $metrics['lateMinutes'];
         $otM   = $isOff ? 0 : $metrics['overtimeMinutes'];
 
-        $exStmt = $pdo->prepare('SELECT id FROM attendance_logs WHERE employee_id = ? AND attendance_date = ? LIMIT 1');
-        $exStmt->execute([$emp['employee_id'], $date]);
+        $exStmt = $pdo->prepare('SELECT id FROM attendance_logs WHERE tenant_id = ? AND employee_id = ? AND attendance_date = ? LIMIT 1');
+        $exStmt->execute([$activeTenantId, $emp['employee_id'], $date]);
         $exId = $exStmt->fetchColumn();
 
         if ($exId) {
@@ -1270,8 +2203,8 @@ if ($route === 'attendance/manual' && $method === 'POST') {
             $attId = $exId;
         } else {
             $attId = 'att-' . bin2hex(random_bytes(3));
-            $pdo->prepare('INSERT INTO attendance_logs (id, tenant_id, employee_id, attendance_date, shift_id, sign_in, sign_out, break_minutes, working_minutes, late_minutes, overtime_minutes, status, source) VALUES (?, "tenant-1", ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "Manual")')
-                ->execute([$attId, $emp['employee_id'], $date, $emp['shift_id'], $finalIn, $finalOut, $breakMins, $workM, $lateM, $otM, $finalStatus]);
+            $pdo->prepare('INSERT INTO attendance_logs (id, tenant_id, employee_id, attendance_date, shift_id, sign_in, sign_out, break_minutes, working_minutes, late_minutes, overtime_minutes, status, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "Manual")')
+                ->execute([$attId, $activeTenantId, $emp['employee_id'], $date, $emp['shift_id'], $finalIn, $finalOut, $breakMins, $workM, $lateM, $otM, $finalStatus]);
         }
 
         write_audit_log($user['username'], $user['role'], 'MANUAL_ATTENDANCE_LOGGED', 'Attendance', "Marked {$emp['employee_id']} as {$finalStatus} on {$date}", 'Info');
@@ -1283,12 +2216,43 @@ if ($route === 'attendance/manual' && $method === 'POST') {
             'overtimeMinutes' => $otM, 'status' => $finalStatus, 'source' => 'Manual',
         ]);
     }
-    json_response(['error' => 'Database unavailable'], 503);
+
+    $store = load_json_store();
+    $emp = null;
+    foreach ($store['employees'] as $e) {
+        if (($e['tenant_id'] ?? $e['tenantId'] ?? 'tenant-1') === $activeTenantId && strtoupper($e['employee_id'] ?? $e['employeeId'] ?? '') === $empId) {
+            $emp = map_employee_row($e);
+            break;
+        }
+    }
+    if (!$emp) json_response(['error' => 'Employee not found.'], 404);
+    $shift = null;
+    foreach ($store['shifts'] as $s) {
+        if ($s['id'] === $emp['shiftId']) { $shift = $s; break; }
+    }
+    $breakMins = (int)($shift['break_minutes'] ?? $shift['breakMinutes'] ?? 0);
+    $isOff = ($statusIn === 'Absent' || $statusIn === 'On Leave');
+    $metrics = compute_attendance_metrics($isOff ? null : $signIn, $isOff ? null : $signOut, $shift, $breakMins);
+    $rec = [
+        'id' => 'att-' . bin2hex(random_bytes(3)), 'tenant_id' => $activeTenantId,
+        'employeeId' => $emp['employeeId'], 'employeeName' => $emp['name'],
+        'biometricId' => $emp['biometricId'], 'branch' => $emp['branch'],
+        'date' => $date, 'shiftId' => $emp['shiftId'],
+        'signIn' => $isOff ? null : $signIn, 'signOut' => $isOff ? null : $signOut,
+        'breakMinutes' => $breakMins,
+        'workingMinutes' => $isOff ? 0 : $metrics['workingMinutes'],
+        'lateMinutes' => $isOff ? 0 : $metrics['lateMinutes'],
+        'overtimeMinutes' => $isOff ? 0 : $metrics['overtimeMinutes'],
+        'status' => $statusIn ?: $metrics['status'], 'source' => 'Manual',
+    ];
+    array_unshift($store['attendance'], $rec);
+    save_json_store($store);
+    json_response($rec);
 }
 
 if ($route === 'attendance/correction' && $method === 'POST') {
     require_authority($user);
-    $tenant = get_tenant_array($pdo);
+    $tenant = get_tenant_array($pdo, $activeTenantId);
     if (plan_rank($tenant['saasPlan']) < 2) {
         json_response(['error' => 'Attendance corrections require Standard Plan or higher.'], 403);
     }
@@ -1300,8 +2264,8 @@ if ($route === 'attendance/correction' && $method === 'POST') {
         json_response(['error' => 'Correction reason is required for audit compliance.'], 400);
     }
     if ($pdo) {
-        $st = $pdo->prepare('SELECT * FROM attendance_logs WHERE id = ? LIMIT 1');
-        $st->execute([$attId]);
+        $st = $pdo->prepare('SELECT * FROM attendance_logs WHERE id = ? AND tenant_id = ? LIMIT 1');
+        $st->execute([$attId, $activeTenantId]);
         $att = $st->fetch();
         if (!$att) json_response(['error' => 'Attendance record not found.'], 404);
 
@@ -1320,11 +2284,37 @@ if ($route === 'attendance/correction' && $method === 'POST') {
         write_audit_log($user['username'], $user['role'], 'ATTENDANCE_CORRECTED', 'Attendance', "Corrected {$att['employee_id']} ({$att['attendance_date']}) | Reason: {$reason}", 'Warning');
         json_response(['ok' => true]);
     }
-    json_response(['error' => 'Database unavailable'], 503);
+    $store = load_json_store();
+    foreach ($store['attendance'] as &$att) {
+        if ($att['id'] === $attId && ($att['tenant_id'] ?? $att['tenantId'] ?? 'tenant-1') === $activeTenantId) {
+            $shift = null;
+            foreach ($store['shifts'] as $s) {
+                if ($s['id'] === ($att['shiftId'] ?? '')) { $shift = $s; break; }
+            }
+            $metrics = compute_attendance_metrics($newIn, $newOut, $shift, (int)($att['breakMinutes'] ?? 0));
+            array_unshift($store['corrections'], [
+                'id' => 'cor-' . bin2hex(random_bytes(3)), 'tenant_id' => $activeTenantId,
+                'attendanceId' => $att['id'], 'employeeId' => $att['employeeId'],
+                'employeeName' => $att['employeeName'] ?? $att['employeeId'], 'date' => $att['date'],
+                'oldSignIn' => $att['signIn'] ?? null, 'oldSignOut' => $att['signOut'] ?? null,
+                'newSignIn' => $newIn, 'newSignOut' => $newOut,
+                'reason' => $reason, 'correctedBy' => $user['username'], 'correctedAt' => gmdate('c'),
+            ]);
+            $att['signIn'] = $newIn;
+            $att['signOut'] = $newOut;
+            $att['workingMinutes'] = $metrics['workingMinutes'];
+            $att['lateMinutes'] = $metrics['lateMinutes'];
+            $att['overtimeMinutes'] = $metrics['overtimeMinutes'];
+            $att['status'] = $metrics['status'];
+            save_json_store($store);
+            json_response(['ok' => true]);
+        }
+    }
+    json_response(['error' => 'Attendance record not found.'], 404);
 }
 
 if ($route === 'attendance/gps-checkin' && $method === 'POST') {
-    $tenant = get_tenant_array($pdo);
+    $tenant = get_tenant_array($pdo, $activeTenantId);
     if (plan_rank($tenant['saasPlan']) < 4) {
         json_response(['error' => 'GPS Geofenced Self Check-In requires Premium Plan.'], 403);
     }
@@ -1352,8 +2342,8 @@ if ($route === 'attendance/gps-checkin' && $method === 'POST') {
     }
 
     if ($pdo) {
-        $empStmt = $pdo->prepare('SELECT * FROM employees WHERE employee_id = ? LIMIT 1');
-        $empStmt->execute([$empId]);
+        $empStmt = $pdo->prepare('SELECT * FROM employees WHERE tenant_id = ? AND employee_id = ? LIMIT 1');
+        $empStmt->execute([$activeTenantId, $empId]);
         $emp = $empStmt->fetch();
         if (!$emp) json_response(['error' => 'Employee record not found.'], 404);
 
@@ -1364,16 +2354,16 @@ if ($route === 'attendance/gps-checkin' && $method === 'POST') {
         $todayStr = gmdate('Y-m-d');
         $nowHHMM  = gmdate('H:i');
 
-        $attStmt = $pdo->prepare('SELECT * FROM attendance_logs WHERE employee_id = ? AND attendance_date = ? LIMIT 1');
-        $attStmt->execute([$empId, $todayStr]);
+        $attStmt = $pdo->prepare('SELECT * FROM attendance_logs WHERE tenant_id = ? AND employee_id = ? AND attendance_date = ? LIMIT 1');
+        $attStmt->execute([$activeTenantId, $empId, $todayStr]);
         $att = $attStmt->fetch();
 
         if ($action === 'checkin') {
             if ($att && !empty($att['sign_in'])) json_response(['error' => 'You have already checked in today.'], 400);
             $metrics = compute_attendance_metrics($nowHHMM, null, $shift, 0);
             $attId = 'att-' . bin2hex(random_bytes(3));
-            $pdo->prepare('INSERT INTO attendance_logs (id, tenant_id, employee_id, attendance_date, shift_id, sign_in, break_minutes, working_minutes, late_minutes, overtime_minutes, status, source, gps_lat, gps_lng) VALUES (?, "tenant-1", ?, ?, ?, ?, 0, 0, ?, 0, ?, "GPS Mobile", ?, ?)')
-                ->execute([$attId, $empId, $todayStr, $emp['shift_id'], $nowHHMM, $metrics['lateMinutes'], $metrics['status'], $lat ?? $geo['latitude'], $lng ?? $geo['longitude']]);
+            $pdo->prepare('INSERT INTO attendance_logs (id, tenant_id, employee_id, attendance_date, shift_id, sign_in, break_minutes, working_minutes, late_minutes, overtime_minutes, status, source, gps_lat, gps_lng) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?, "GPS Mobile", ?, ?)')
+                ->execute([$attId, $activeTenantId, $empId, $todayStr, $emp['shift_id'], $nowHHMM, $metrics['lateMinutes'], $metrics['status'], $lat ?? $geo['latitude'], $lng ?? $geo['longitude']]);
         } elseif ($action === 'break_start') {
             if (!$att || empty($att['sign_in'])) json_response(['error' => 'Check in first before starting break.'], 400);
             $pdo->prepare('UPDATE attendance_logs SET break_active_since = UTC_TIMESTAMP() WHERE id = ?')->execute([$att['id']]);
@@ -1403,7 +2393,7 @@ if ($route === 'attendance/gps-checkin' && $method === 'POST') {
 // =========================================================================
 if ($route === 'biometric/devices' && $method === 'POST') {
     require_authority($user);
-    $tenant = get_tenant_array($pdo);
+    $tenant = get_tenant_array($pdo, $activeTenantId);
     if (plan_rank($tenant['saasPlan']) < 3) {
         json_response(['error' => 'Biometric Integration requires Advance Plan or higher.'], 403);
     }
@@ -1420,25 +2410,79 @@ if ($route === 'biometric/devices' && $method === 'POST') {
     $token    = 'te_bio_' . bin2hex(random_bytes(6));
 
     if ($pdo) {
-        $pdo->prepare('INSERT INTO biometric_devices (id, tenant_id, device_name, serial_number, brand, model, branch, location, push_token, status, total_punches_synced) VALUES (?, "tenant-1", ?, ?, ?, ?, ?, ?, ?, "Online", 0)')
-            ->execute([$id, $devName, $serial, $brand, $model, $branch, $location, $token]);
-        write_audit_log($user['username'], $user['role'], 'BIOMETRIC_DEVICE_ADDED', 'Biometric', "Registered {$brand} {$model} ({$serial}) at {$branch}", 'Info');
-        json_response([
-            'id' => $id, 'deviceName' => $devName, 'serialNumber' => $serial, 'brand' => $brand,
-            'model' => $model, 'branch' => $branch, 'location' => $location, 'pushToken' => $token,
-            'lastSyncAt' => null, 'status' => 'Online', 'totalPunchesSynced' => 0,
-        ]);
+        $pdo->prepare('INSERT INTO biometric_devices (id, tenant_id, device_name, serial_number, brand, model, branch, location, push_token, status, total_punches_synced) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "Online", 0)')
+            ->execute([$id, $activeTenantId, $devName, $serial, $brand, $model, $branch, $location, $token]);
+    } else {
+        $store = load_json_store();
+        $store['devices'][] = [
+            'id' => $id, 'tenant_id' => $activeTenantId, 'device_name' => $devName, 'serial_number' => $serial,
+            'brand' => $brand, 'model' => $model, 'branch' => $branch, 'location' => $location,
+            'push_token' => $token, 'last_sync_at' => null, 'status' => 'Online', 'total_punches_synced' => 0,
+        ];
+        save_json_store($store);
     }
-    json_response(['error' => 'Database unavailable'], 503);
+    write_audit_log($user['username'], $user['role'], 'BIOMETRIC_DEVICE_ADDED', 'Biometric', "Registered {$brand} {$model} ({$serial}) at {$branch}", 'Info');
+    json_response([
+        'id' => $id, 'deviceName' => $devName, 'serialNumber' => $serial, 'brand' => $brand,
+        'model' => $model, 'branch' => $branch, 'location' => $location, 'pushToken' => $token,
+        'lastSyncAt' => null, 'status' => 'Online', 'totalPunchesSynced' => 0,
+    ]);
+}
+
+if (preg_match('#^biometric/devices/([^/]+)$#', $route, $m) && $method === 'PUT') {
+    require_authority($user);
+    $devId = $m[1];
+    if ($pdo) {
+        $st = $pdo->prepare('SELECT * FROM biometric_devices WHERE id = ? AND tenant_id = ? LIMIT 1');
+        $st->execute([$devId, $activeTenantId]);
+        $cur = $st->fetch();
+        if (!$cur) json_response(['error' => 'Biometric device not found.'], 404);
+        $status = ($input['status'] ?? $cur['status']) === 'Offline' ? 'Offline' : 'Online';
+        $pdo->prepare('UPDATE biometric_devices SET device_name = ?, serial_number = ?, brand = ?, model = ?, branch = ?, location = ?, status = ? WHERE id = ? AND tenant_id = ?')
+            ->execute([
+                trim((string)($input['deviceName'] ?? $cur['device_name'])),
+                strtoupper(trim((string)($input['serialNumber'] ?? $cur['serial_number']))),
+                $input['brand'] ?? $cur['brand'],
+                trim((string)($input['model'] ?? $cur['model'])),
+                $input['branch'] ?? $cur['branch'],
+                trim((string)($input['location'] ?? $cur['location'])),
+                $status, $devId, $activeTenantId,
+            ]);
+        $st->execute([$devId, $activeTenantId]);
+        write_audit_log($user['username'], $user['role'], 'BIOMETRIC_DEVICE_UPDATED', 'Biometric', "Updated biometric device {$devId}", 'Info');
+        json_response(map_device_row($st->fetch()));
+    }
+    $store = load_json_store();
+    $updated = null;
+    foreach ($store['devices'] as &$d) {
+        if ($d['id'] === $devId && ($d['tenant_id'] ?? $d['tenantId'] ?? 'tenant-1') === $activeTenantId) {
+            if (isset($input['deviceName'])) $d['device_name'] = trim((string)$input['deviceName']);
+            if (isset($input['serialNumber'])) $d['serial_number'] = strtoupper(trim((string)$input['serialNumber']));
+            if (isset($input['brand'])) $d['brand'] = $input['brand'];
+            if (isset($input['model'])) $d['model'] = trim((string)$input['model']);
+            if (isset($input['branch'])) $d['branch'] = $input['branch'];
+            if (isset($input['location'])) $d['location'] = trim((string)$input['location']);
+            if (isset($input['status'])) $d['status'] = $input['status'] === 'Offline' ? 'Offline' : 'Online';
+            $updated = map_device_row($d);
+            break;
+        }
+    }
+    unset($d);
+    if (!$updated) json_response(['error' => 'Biometric device not found.'], 404);
+    save_json_store($store);
+    json_response($updated);
 }
 
 if (preg_match('#^biometric/devices/([^/]+)$#', $route, $m) && $method === 'DELETE') {
     require_authority($user);
     if ($pdo) {
-        $pdo->prepare('DELETE FROM biometric_devices WHERE id = ?')->execute([$m[1]]);
-        json_response(['ok' => true]);
+        $pdo->prepare('DELETE FROM biometric_devices WHERE id = ? AND tenant_id = ?')->execute([$m[1], $activeTenantId]);
+    } else {
+        $store = load_json_store();
+        $store['devices'] = array_values(array_filter($store['devices'], static fn($d) => !($d['id'] === $m[1] && ($d['tenant_id'] ?? $d['tenantId'] ?? 'tenant-1') === $activeTenantId)));
+        save_json_store($store);
     }
-    json_response(['error' => 'Database unavailable'], 503);
+    json_response(['ok' => true]);
 }
 
 if ($route === 'biometric/map-employee' && $method === 'POST') {
@@ -1446,16 +2490,25 @@ if ($route === 'biometric/map-employee' && $method === 'POST') {
     $empId = strtoupper(trim((string)($input['employeeId'] ?? '')));
     $bioId = trim((string)($input['biometricId'] ?? ''));
     if ($pdo) {
-        $pdo->prepare('UPDATE employees SET biometric_id = ? WHERE UPPER(employee_id) = ?')->execute([$bioId, $empId]);
-        write_audit_log($user['username'], $user['role'], 'BIOMETRIC_ID_MAPPED', 'Biometric', "Mapped {$empId} -> Biometric ID {$bioId}", 'Info');
-        json_response(['ok' => true]);
+        $pdo->prepare('UPDATE employees SET biometric_id = ? WHERE tenant_id = ? AND UPPER(employee_id) = ?')->execute([$bioId, $activeTenantId, $empId]);
+    } else {
+        $store = load_json_store();
+        foreach ($store['employees'] as &$e) {
+            if (($e['tenant_id'] ?? $e['tenantId'] ?? 'tenant-1') === $activeTenantId && strtoupper($e['employee_id'] ?? $e['employeeId'] ?? '') === $empId) {
+                $e['biometric_id'] = $bioId;
+                break;
+            }
+        }
+        unset($e);
+        save_json_store($store);
     }
-    json_response(['error' => 'Database unavailable'], 503);
+    write_audit_log($user['username'], $user['role'], 'BIOMETRIC_ID_MAPPED', 'Biometric', "Mapped {$empId} -> Biometric ID {$bioId}", 'Info');
+    json_response(['ok' => true]);
 }
 
 if ($route === 'biometric/import' && $method === 'POST') {
     require_authority($user);
-    $tenant = get_tenant_array($pdo);
+    $tenant = get_tenant_array($pdo, $activeTenantId);
     if (plan_rank($tenant['saasPlan']) < 3) {
         json_response(['error' => 'Biometric Integration requires Advance Plan or higher.'], 403);
     }
@@ -1470,7 +2523,9 @@ if ($route === 'biometric/import' && $method === 'POST') {
     $unmatchedIds   = [];
 
     if ($pdo) {
-        $emps = $pdo->query('SELECT * FROM employees')->fetchAll();
+        $empStmt = $pdo->prepare('SELECT * FROM employees WHERE tenant_id = ?');
+        $empStmt->execute([$activeTenantId]);
+        $emps = $empStmt->fetchAll();
         $empByBio = [];
         foreach ($emps as $e) {
             if (!empty($e['biometric_id'])) {
@@ -1478,7 +2533,9 @@ if ($route === 'biometric/import' && $method === 'POST') {
             }
         }
         $shifts = [];
-        foreach ($pdo->query('SELECT * FROM shifts')->fetchAll() as $sh) {
+        $shStmt = $pdo->prepare('SELECT * FROM shifts WHERE tenant_id = ?');
+        $shStmt->execute([$activeTenantId]);
+        foreach ($shStmt->fetchAll() as $sh) {
             $shifts[$sh['id']] = $sh;
         }
 
@@ -1503,22 +2560,22 @@ if ($route === 'biometric/import' && $method === 'POST') {
             $brk     = (int)($shift['break_minutes'] ?? 30);
             $metrics = compute_attendance_metrics($signIn, $signOut, $shift, $brk);
 
-            $exStmt = $pdo->prepare('SELECT id FROM attendance_logs WHERE employee_id = ? AND attendance_date = ? LIMIT 1');
-            $exStmt->execute([$emp['employee_id'], $dateStr]);
+            $exStmt = $pdo->prepare('SELECT id FROM attendance_logs WHERE tenant_id = ? AND employee_id = ? AND attendance_date = ? LIMIT 1');
+            $exStmt->execute([$activeTenantId, $emp['employee_id'], $dateStr]);
             $exId = $exStmt->fetchColumn();
 
             if ($exId) {
                 $pdo->prepare('UPDATE attendance_logs SET sign_in = ?, sign_out = ?, break_minutes = ?, working_minutes = ?, late_minutes = ?, overtime_minutes = ?, status = ?, source = "Biometric USB", device_serial = ? WHERE id = ?')
                     ->execute([$signIn, $signOut, $brk, $metrics['workingMinutes'], $metrics['lateMinutes'], $metrics['overtimeMinutes'], $metrics['status'], $deviceSerial, $exId]);
             } else {
-                $pdo->prepare('INSERT INTO attendance_logs (id, tenant_id, employee_id, attendance_date, shift_id, sign_in, sign_out, break_minutes, working_minutes, late_minutes, overtime_minutes, status, source, device_serial) VALUES (?, "tenant-1", ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "Biometric USB", ?)')
-                    ->execute(['att-' . bin2hex(random_bytes(3)), $emp['employee_id'], $dateStr, $emp['shift_id'], $signIn, $signOut, $brk, $metrics['workingMinutes'], $metrics['lateMinutes'], $metrics['overtimeMinutes'], $metrics['status'], $deviceSerial]);
+                $pdo->prepare('INSERT INTO attendance_logs (id, tenant_id, employee_id, attendance_date, shift_id, sign_in, sign_out, break_minutes, working_minutes, late_minutes, overtime_minutes, status, source, device_serial) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "Biometric USB", ?)')
+                    ->execute(['att-' . bin2hex(random_bytes(3)), $activeTenantId, $emp['employee_id'], $dateStr, $emp['shift_id'], $signIn, $signOut, $brk, $metrics['workingMinutes'], $metrics['lateMinutes'], $metrics['overtimeMinutes'], $metrics['status'], $deviceSerial]);
             }
             $matchedRecords++;
         }
 
-        $pdo->prepare('UPDATE biometric_devices SET last_sync_at = UTC_TIMESTAMP(), status = "Online", total_punches_synced = total_punches_synced + ? WHERE serial_number = ?')
-            ->execute([count($punches), $deviceSerial]);
+        $pdo->prepare('UPDATE biometric_devices SET last_sync_at = UTC_TIMESTAMP(), status = "Online", total_punches_synced = total_punches_synced + ? WHERE tenant_id = ? AND serial_number = ?')
+            ->execute([count($punches), $activeTenantId, $deviceSerial]);
         write_audit_log($user['username'], $user['role'], 'BIOMETRIC_USB_IMPORT', 'Biometric', 'Imported ' . count($punches) . " raw punches -> {$matchedRecords} attendance records updated", 'Info');
         json_response([
             'totalPunchesParsed' => count($punches),
@@ -1533,7 +2590,7 @@ if ($route === 'biometric/import' && $method === 'POST') {
 // LEAVES & DAILY WORK REPORTS
 // =========================================================================
 if ($route === 'leaves' && $method === 'POST') {
-    $tenant = get_tenant_array($pdo);
+    $tenant = get_tenant_array($pdo, $activeTenantId);
     if (plan_rank($tenant['saasPlan']) < 2) {
         json_response(['error' => 'Leave Management requires Standard Plan or higher.'], 403);
     }
@@ -1544,25 +2601,44 @@ if ($route === 'leaves' && $method === 'POST') {
     $reason    = trim((string)($input['reason'] ?? ''));
     $days      = max(1, (int)round((strtotime($toDate) - strtotime($fromDate)) / 86400) + 1);
     $lvId      = 'lv-' . bin2hex(random_bytes(3));
+    $initialStatus = (($user['portal'] ?? '') === 'user' && ($input['status'] ?? '') === 'Approved') ? 'Approved' : 'Pending';
+    $revBy     = $initialStatus === 'Approved' ? $user['username'] : null;
 
     if ($pdo) {
-        $empStmt = $pdo->prepare('SELECT employee_id, name, department FROM employees WHERE UPPER(employee_id) = ? LIMIT 1');
-        $empStmt->execute([$targetEmpId]);
+        $empStmt = $pdo->prepare('SELECT employee_id, name, department FROM employees WHERE tenant_id = ? AND UPPER(employee_id) = ? LIMIT 1');
+        $empStmt->execute([$activeTenantId, $targetEmpId]);
         $emp = $empStmt->fetch();
         if (!$emp) json_response(['error' => 'Employee not found.'], 404);
 
-        $pdo->prepare('INSERT INTO leave_requests (id, tenant_id, employee_id, leave_type, from_date, to_date, days, reason, status) VALUES (?, "tenant-1", ?, ?, ?, ?, ?, ?, "Pending")')
-            ->execute([$lvId, $emp['employee_id'], $leaveType, $fromDate, $toDate, $days, $reason]);
+        $pdo->prepare('INSERT INTO leave_requests (id, tenant_id, employee_id, leave_type, from_date, to_date, days, reason, status, reviewed_by, reviewed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ' . ($revBy ? 'UTC_TIMESTAMP()' : 'NULL') . ')')
+            ->execute([$lvId, $activeTenantId, $emp['employee_id'], $leaveType, $fromDate, $toDate, $days, $reason, $initialStatus, $revBy]);
 
-        write_audit_log($user['username'], $user['role'], 'LEAVE_APPLIED', 'Leaves', "{$emp['name']} applied for {$days} day(s) {$leaveType} leave", 'Info');
+        write_audit_log($user['username'], $user['role'], 'LEAVE_APPLIED', 'Leaves', "{$emp['name']} recorded for {$days} day(s) {$leaveType} leave ({$initialStatus})", 'Info');
         json_response([
             'id' => $lvId, 'employeeId' => $emp['employee_id'], 'employeeName' => $emp['name'],
             'department' => $emp['department'], 'leaveType' => $leaveType, 'fromDate' => $fromDate,
-            'toDate' => $toDate, 'days' => $days, 'reason' => $reason, 'status' => 'Pending',
-            'appliedAt' => gmdate('c'),
+            'toDate' => $toDate, 'days' => $days, 'reason' => $reason, 'status' => $initialStatus,
+            'reviewedBy' => $revBy, 'appliedAt' => gmdate('c'),
         ]);
     }
-    json_response(['error' => 'Database unavailable'], 503);
+    $store = load_json_store();
+    $emp = null;
+    foreach ($store['employees'] as $e) {
+        if (($e['tenant_id'] ?? $e['tenantId'] ?? 'tenant-1') === $activeTenantId && strtoupper($e['employee_id'] ?? $e['employeeId'] ?? '') === $targetEmpId) {
+            $emp = map_employee_row($e);
+            break;
+        }
+    }
+    if (!$emp) json_response(['error' => 'Employee not found.'], 404);
+    $rec = [
+        'id' => $lvId, 'tenant_id' => $activeTenantId, 'employeeId' => $emp['employeeId'],
+        'employeeName' => $emp['name'], 'department' => $emp['department'], 'leaveType' => $leaveType,
+        'fromDate' => $fromDate, 'toDate' => $toDate, 'days' => $days, 'reason' => $reason,
+        'status' => $initialStatus, 'reviewedBy' => $revBy, 'appliedAt' => gmdate('c'),
+    ];
+    array_unshift($store['leaves'], $rec);
+    save_json_store($store);
+    json_response($rec);
 }
 
 if (preg_match('#^leaves/([^/]+)$#', $route, $m) && $method === 'PUT') {
@@ -1570,16 +2646,41 @@ if (preg_match('#^leaves/([^/]+)$#', $route, $m) && $method === 'PUT') {
     $lvId   = $m[1];
     $status = ($input['status'] ?? '') === 'Rejected' ? 'Rejected' : 'Approved';
     if ($pdo) {
-        $pdo->prepare('UPDATE leave_requests SET status = ?, reviewed_by = ?, reviewed_at = UTC_TIMESTAMP() WHERE id = ?')
-            ->execute([$status, $user['username'], $lvId]);
-        write_audit_log($user['username'], $user['role'], 'LEAVE_' . strtoupper($status), 'Leaves', "{$status} leave request {$lvId}", 'Info');
-        json_response(['ok' => true, 'id' => $lvId, 'status' => $status]);
+        $pdo->prepare('UPDATE leave_requests SET status = ?, reviewed_by = ?, reviewed_at = UTC_TIMESTAMP() WHERE id = ? AND tenant_id = ?')
+            ->execute([$status, $user['username'], $lvId, $activeTenantId]);
+    } else {
+        $store = load_json_store();
+        foreach ($store['leaves'] as &$lv) {
+            if ($lv['id'] === $lvId && ($lv['tenant_id'] ?? $lv['tenantId'] ?? 'tenant-1') === $activeTenantId) {
+                $lv['status'] = $status;
+                $lv['reviewedBy'] = $user['username'];
+                $lv['reviewedAt'] = gmdate('c');
+                break;
+            }
+        }
+        unset($lv);
+        save_json_store($store);
     }
-    json_response(['error' => 'Database unavailable'], 503);
+    write_audit_log($user['username'], $user['role'], 'LEAVE_' . strtoupper($status), 'Leaves', "{$status} leave request {$lvId}", 'Info');
+    json_response(['ok' => true, 'id' => $lvId, 'status' => $status]);
+}
+
+if (preg_match('#^leaves/([^/]+)$#', $route, $m) && $method === 'DELETE') {
+    require_authority($user);
+    $lvId = $m[1];
+    if ($pdo) {
+        $pdo->prepare('DELETE FROM leave_requests WHERE id = ? AND tenant_id = ?')->execute([$lvId, $activeTenantId]);
+    } else {
+        $store = load_json_store();
+        $store['leaves'] = array_values(array_filter($store['leaves'], static fn($l) => !($l['id'] === $lvId && ($l['tenant_id'] ?? $l['tenantId'] ?? 'tenant-1') === $activeTenantId)));
+        save_json_store($store);
+    }
+    write_audit_log($user['username'], $user['role'], 'LEAVE_DELETED', 'Leaves', "Deleted leave request {$lvId}", 'Warning');
+    json_response(['ok' => true]);
 }
 
 if ($route === 'work-reports' && $method === 'POST') {
-    $tenant = get_tenant_array($pdo);
+    $tenant = get_tenant_array($pdo, $activeTenantId);
     if (plan_rank($tenant['saasPlan']) < 4) {
         json_response(['error' => 'Daily Work Reports require Premium Plan.'], 403);
     }
@@ -1591,13 +2692,13 @@ if ($route === 'work-reports' && $method === 'POST') {
     $wrId    = 'wr-' . bin2hex(random_bytes(3));
 
     if ($pdo) {
-        $empStmt = $pdo->prepare('SELECT employee_id, name, department FROM employees WHERE employee_id = ? LIMIT 1');
-        $empStmt->execute([$empId]);
+        $empStmt = $pdo->prepare('SELECT employee_id, name, department FROM employees WHERE tenant_id = ? AND employee_id = ? LIMIT 1');
+        $empStmt->execute([$activeTenantId, $empId]);
         $emp = $empStmt->fetch();
         if (!$emp) json_response(['error' => 'Employee not found.'], 404);
 
-        $pdo->prepare('INSERT INTO work_reports (id, tenant_id, employee_id, report_date, summary, tasks_completed, hours_spent) VALUES (?, "tenant-1", ?, ?, ?, ?, ?)')
-            ->execute([$wrId, $emp['employee_id'], $date, $summary, $tasks, $hours]);
+        $pdo->prepare('INSERT INTO work_reports (id, tenant_id, employee_id, report_date, summary, tasks_completed, hours_spent) VALUES (?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$wrId, $activeTenantId, $emp['employee_id'], $date, $summary, $tasks, $hours]);
 
         json_response([
             'id' => $wrId, 'employeeId' => $emp['employee_id'], 'employeeName' => $emp['name'],
@@ -1605,7 +2706,15 @@ if ($route === 'work-reports' && $method === 'POST') {
             'tasksCompleted' => $tasks, 'hoursSpent' => $hours, 'submittedAt' => gmdate('c'),
         ]);
     }
-    json_response(['error' => 'Database unavailable'], 503);
+    $store = load_json_store();
+    $rec = [
+        'id' => $wrId, 'tenant_id' => $activeTenantId, 'employeeId' => $empId,
+        'employeeName' => $user['displayName'] ?? $empId, 'department' => $user['department'] ?? '',
+        'date' => $date, 'summary' => $summary, 'tasksCompleted' => $tasks, 'hoursSpent' => $hours, 'submittedAt' => gmdate('c'),
+    ];
+    array_unshift($store['work_reports'], $rec);
+    save_json_store($store);
+    json_response($rec);
 }
 
 // =========================================================================
@@ -1618,20 +2727,19 @@ if ($route === 'payroll/generate' && $method === 'POST') {
         json_response(['error' => 'Valid YYYY-MM month is required.'], 400);
     }
     $ay = trim((string)($input['academicYear'] ?? '2026-2027')) ?: '2026-2027';
-    $tenant = get_tenant_array($pdo);
+    $tenant = get_tenant_array($pdo, $activeTenantId);
     $caps   = build_capabilities($tenant['saasPlan']);
     $rules  = $tenant['payrollRules'];
     $workingDays = max(1, (int)$rules['workingDaysPerMonth']);
-    $runId = 'pay-' . $month;
+    $runId = $activeTenantId === 'tenant-1' ? "pay-{$month}" : "pay-{$activeTenantId}-{$month}";
 
     if ($pdo) {
-        $exStmt = $pdo->prepare('SELECT status FROM payroll_runs WHERE id = ? LIMIT 1');
-        $exStmt->execute([$runId]);
+        $exStmt = $pdo->prepare('SELECT status FROM payroll_runs WHERE id = ? AND tenant_id = ? LIMIT 1');
+        $exStmt->execute([$runId, $activeTenantId]);
         if ($exStmt->fetchColumn() === 'Approved') {
             json_response(['error' => "Payroll for {$month} is already Approved and locked."], 400);
         }
 
-        // Preserve manual bonus / advance edits if recalculating a Draft/Reviewed month
         $existingItems = [];
         $itStmt = $pdo->prepare('SELECT employee_id, bonus_allowance, advance_deduction FROM payroll_items WHERE payroll_run_id = ?');
         $itStmt->execute([$runId]);
@@ -1639,13 +2747,16 @@ if ($route === 'payroll/generate' && $method === 'POST') {
             $existingItems[$ir['employee_id']] = $ir;
         }
 
-        $pdo->prepare('INSERT INTO payroll_runs (id, tenant_id, month, academic_year, status, generated_by) VALUES (?, "tenant-1", ?, ?, "Draft", ?) ON DUPLICATE KEY UPDATE academic_year = VALUES(academic_year), status = "Draft", generated_by = VALUES(generated_by), generated_at = UTC_TIMESTAMP()')
-            ->execute([$runId, $month, $ay, $user['username']]);
+        $pdo->prepare('INSERT INTO payroll_runs (id, tenant_id, month, academic_year, status, generated_by) VALUES (?, ?, ?, ?, "Draft", ?) ON DUPLICATE KEY UPDATE academic_year = VALUES(academic_year), status = "Draft", generated_by = VALUES(generated_by), generated_at = UTC_TIMESTAMP()')
+            ->execute([$runId, $activeTenantId, $month, $ay, $user['username']]);
         $pdo->prepare('DELETE FROM payroll_items WHERE payroll_run_id = ?')->execute([$runId]);
 
-        $emps = $pdo->query('SELECT * FROM employees WHERE status = "Active" ORDER BY employee_id ASC')->fetchAll();
-        $attStmt = $pdo->prepare('SELECT status, late_minutes, overtime_minutes FROM attendance_logs WHERE employee_id = ? AND attendance_date LIKE ?');
-        $lvStmt  = $pdo->prepare('SELECT COALESCE(SUM(days), 0) FROM leave_requests WHERE employee_id = ? AND status = "Approved" AND (from_date LIKE ? OR to_date LIKE ?)');
+        $eStmt = $pdo->prepare('SELECT * FROM employees WHERE tenant_id = ? AND status = "Active" ORDER BY employee_id ASC');
+        $eStmt->execute([$activeTenantId]);
+        $emps = $eStmt->fetchAll();
+
+        $attStmt = $pdo->prepare('SELECT status, late_minutes, overtime_minutes FROM attendance_logs WHERE tenant_id = ? AND employee_id = ? AND attendance_date LIKE ?');
+        $lvStmt  = $pdo->prepare('SELECT COALESCE(SUM(days), 0) FROM leave_requests WHERE tenant_id = ? AND employee_id = ? AND status = "Approved" AND (from_date LIKE ? OR to_date LIKE ?)');
         $insItem = $pdo->prepare('INSERT INTO payroll_items (id, payroll_run_id, employee_id, present_days, absent_days, leave_days, late_minutes, overtime_minutes, earned_basic, overtime_pay, bonus_allowance, late_fine, advance_deduction, pf_deduction, esic_deduction, professional_tax, tds_deduction, gross_earnings, total_deductions, net_payable) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
 
         $totalGross = 0.0;
@@ -1653,10 +2764,10 @@ if ($route === 'payroll/generate' && $method === 'POST') {
         $totalNet   = 0.0;
 
         foreach ($emps as $emp) {
-            $attStmt->execute([$emp['employee_id'], $month . '%']);
+            $attStmt->execute([$activeTenantId, $emp['employee_id'], $month . '%']);
             $logs = $attStmt->fetchAll();
 
-            $lvStmt->execute([$emp['employee_id'], $month . '%', $month . '%']);
+            $lvStmt->execute([$activeTenantId, $emp['employee_id'], $month . '%', $month . '%']);
             $leaveDays = (float)$lvStmt->fetchColumn();
 
             $recPresent = 0.0;
@@ -1707,12 +2818,30 @@ if ($route === 'payroll/generate' && $method === 'POST') {
             ->execute([$totalGross, $totalDed, $totalNet, $runId]);
 
         write_audit_log($user['username'], $user['role'], 'PAYROLL_CALCULATED', 'Payroll', "Calculated payroll run for {$month} (Net INR {$totalNet})", 'Info');
-        $runs = build_pdo_payroll_runs($pdo);
-        foreach ($runs as $r) {
+        foreach (build_pdo_payroll_runs($pdo, $activeTenantId) as $r) {
             if ($r['id'] === $runId) json_response($r);
         }
     }
-    json_response(['error' => 'Database unavailable'], 503);
+
+    $store = load_json_store();
+    $exIdx = -1;
+    foreach ($store['payroll_runs'] as $idx => $pr) {
+        if (($pr['tenant_id'] ?? $pr['tenantId'] ?? 'tenant-1') === $activeTenantId && ($pr['month'] ?? '') === $month) {
+            $exIdx = $idx;
+            break;
+        }
+    }
+    if ($exIdx >= 0 && ($store['payroll_runs'][$exIdx]['status'] ?? '') === 'Approved') {
+        json_response(['error' => "Payroll for {$month} is already Approved and locked."], 400);
+    }
+    $tEmps = array_values(array_filter($store['employees'], static fn($e) => ($e['tenant_id'] ?? $e['tenantId'] ?? 'tenant-1') === $activeTenantId));
+    $tAtt  = array_values(array_filter($store['attendance'], static fn($a) => ($a['tenant_id'] ?? $a['tenantId'] ?? 'tenant-1') === $activeTenantId));
+    $tLvs  = array_values(array_filter($store['leaves'], static fn($l) => ($l['tenant_id'] ?? $l['tenantId'] ?? 'tenant-1') === $activeTenantId));
+    $run   = build_json_payroll_run($month, $ay, $tEmps, $tAtt, $tLvs, $tenant, $user['username'], 'Draft', $exIdx >= 0 ? ($store['payroll_runs'][$exIdx]['items'] ?? []) : []);
+    if ($exIdx >= 0) $store['payroll_runs'][$exIdx] = $run;
+    else array_unshift($store['payroll_runs'], $run);
+    save_json_store($store);
+    json_response($run);
 }
 
 if (preg_match('#^payroll/([^/]+)/item$#', $route, $m) && $method === 'PUT') {
@@ -1723,8 +2852,8 @@ if (preg_match('#^payroll/([^/]+)/item$#', $route, $m) && $method === 'PUT') {
     $adv   = max(0.0, (float)($input['advanceLoanDeduction'] ?? 0));
 
     if ($pdo) {
-        $rStmt = $pdo->prepare('SELECT status FROM payroll_runs WHERE id = ? LIMIT 1');
-        $rStmt->execute([$runId]);
+        $rStmt = $pdo->prepare('SELECT status FROM payroll_runs WHERE id = ? AND tenant_id = ? LIMIT 1');
+        $rStmt->execute([$runId, $activeTenantId]);
         $status = $rStmt->fetchColumn();
         if (!$status) json_response(['error' => 'Payroll run not found.'], 404);
         if ($status === 'Approved') json_response(['error' => 'Cannot edit an Approved payroll run.'], 400);
@@ -1747,11 +2876,34 @@ if (preg_match('#^payroll/([^/]+)/item$#', $route, $m) && $method === 'PUT') {
         $pdo->prepare('UPDATE payroll_runs SET total_gross = ?, total_deductions = ?, total_net_payable = ? WHERE id = ?')
             ->execute([$s['tg'], $s['td'], $s['tn'], $runId]);
 
-        foreach (build_pdo_payroll_runs($pdo) as $r) {
+        foreach (build_pdo_payroll_runs($pdo, $activeTenantId) as $r) {
             if ($r['id'] === $runId) json_response($r);
         }
     }
-    json_response(['error' => 'Database unavailable'], 503);
+
+    $store = load_json_store();
+    foreach ($store['payroll_runs'] as &$run) {
+        if ($run['id'] === $runId && ($run['tenant_id'] ?? $run['tenantId'] ?? 'tenant-1') === $activeTenantId) {
+            if (($run['status'] ?? '') === 'Approved') json_response(['error' => 'Cannot edit an Approved payroll run.'], 400);
+            foreach ($run['items'] as &$it) {
+                if ($it['employeeId'] === $empId) {
+                    $it['bonusAllowance'] = $bonus;
+                    $it['advanceLoanDeduction'] = $adv;
+                    $it['grossEarnings'] = $it['earnedBasic'] + $it['overtimePay'] + $bonus;
+                    $it['totalDeductions'] = $it['lateFineDeduction'] + $adv + $it['pfDeduction'] + $it['esicDeduction'] + $it['professionalTax'] + $it['tdsDeduction'];
+                    $it['netPayable'] = max(0.0, $it['grossEarnings'] - $it['totalDeductions']);
+                    break;
+                }
+            }
+            unset($it);
+            $run['totalGross'] = array_sum(array_column($run['items'], 'grossEarnings'));
+            $run['totalDeductions'] = array_sum(array_column($run['items'], 'totalDeductions'));
+            $run['totalNetPayable'] = array_sum(array_column($run['items'], 'netPayable'));
+            save_json_store($store);
+            json_response($run);
+        }
+    }
+    json_response(['error' => 'Payroll run not found.'], 404);
 }
 
 if (preg_match('#^payroll/([^/]+)/status$#', $route, $m) && $method === 'PUT') {
@@ -1762,19 +2914,43 @@ if (preg_match('#^payroll/([^/]+)/status$#', $route, $m) && $method === 'PUT') {
         json_response(['error' => 'Invalid payroll status.'], 400);
     }
     if ($pdo) {
+        $curStmt = $pdo->prepare('SELECT status FROM payroll_runs WHERE id = ? AND tenant_id = ? LIMIT 1');
+        $curStmt->execute([$runId, $activeTenantId]);
+        $curStatus = $curStmt->fetchColumn();
+        if (!$curStatus) json_response(['error' => 'Payroll run not found.'], 404);
+        if ($curStatus === 'Approved' && $status === 'Draft' && $user['role'] !== 'vendor' && $user['role'] !== 'super_admin') {
+            json_response(['error' => 'Only Nazim or Supreme Admin can reopen Approved payroll.'], 403);
+        }
+
         if ($status === 'Reviewed') {
-            $pdo->prepare('UPDATE payroll_runs SET status = "Reviewed", reviewed_by = ? WHERE id = ?')->execute([$user['username'], $runId]);
+            $pdo->prepare('UPDATE payroll_runs SET status = "Reviewed", reviewed_by = ? WHERE id = ? AND tenant_id = ?')->execute([$user['username'], $runId, $activeTenantId]);
         } elseif ($status === 'Approved') {
-            $pdo->prepare('UPDATE payroll_runs SET status = "Approved", approved_by = ?, approved_at = UTC_TIMESTAMP() WHERE id = ?')->execute([$user['username'], $runId]);
+            $pdo->prepare('UPDATE payroll_runs SET status = "Approved", approved_by = ?, approved_at = UTC_TIMESTAMP() WHERE id = ? AND tenant_id = ?')->execute([$user['username'], $runId, $activeTenantId]);
         } else {
-            $pdo->prepare('UPDATE payroll_runs SET status = "Draft" WHERE id = ?')->execute([$runId]);
+            $pdo->prepare('UPDATE payroll_runs SET status = "Draft" WHERE id = ? AND tenant_id = ?')->execute([$runId, $activeTenantId]);
         }
         write_audit_log($user['username'], $user['role'], 'PAYROLL_' . strtoupper($status), 'Payroll', "Payroll run {$runId} transitioned to {$status}", $status === 'Approved' ? 'Warning' : 'Info');
-        foreach (build_pdo_payroll_runs($pdo) as $r) {
+        foreach (build_pdo_payroll_runs($pdo, $activeTenantId) as $r) {
             if ($r['id'] === $runId) json_response($r);
         }
     }
-    json_response(['error' => 'Database unavailable'], 503);
+    $store = load_json_store();
+    foreach ($store['payroll_runs'] as &$run) {
+        if ($run['id'] === $runId && ($run['tenant_id'] ?? $run['tenantId'] ?? 'tenant-1') === $activeTenantId) {
+            if (($run['status'] ?? '') === 'Approved' && $status === 'Draft' && $user['role'] !== 'vendor' && $user['role'] !== 'super_admin') {
+                json_response(['error' => 'Only Nazim or Supreme Admin can reopen Approved payroll.'], 403);
+            }
+            $run['status'] = $status;
+            if ($status === 'Reviewed') $run['reviewedBy'] = $user['username'];
+            if ($status === 'Approved') {
+                $run['approvedBy'] = $user['username'];
+                $run['approvedAt'] = gmdate('c');
+            }
+            save_json_store($store);
+            json_response($run);
+        }
+    }
+    json_response(['error' => 'Payroll run not found.'], 404);
 }
 
 json_response(['error' => "Route /api/{$route} not found"], 404);

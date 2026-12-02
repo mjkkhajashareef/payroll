@@ -7,10 +7,16 @@ import {
   appendAuditLog,
   buildPayrollRunObject,
   computeAttendanceMetrics,
+  createDefaultTenant,
+  defaultLeavePolicy,
   getDb,
+  getTenantById,
   saveDb,
+  type ErpDatabase,
 } from './src/server/store';
 import {
+  SESSION_COOKIE_NAME,
+  SESSION_IDLE_TIMEOUT_MS,
   clearFailedAttempts,
   createSession,
   destroySession,
@@ -18,7 +24,9 @@ import {
   getLockoutStatus,
   getSession,
   hashSecret,
+  parseCookieHeader,
   recordFailedAttempt,
+  setSessionTenant,
   unsanitizeCsvValue,
   verifySecret,
 } from './src/server/security';
@@ -28,8 +36,10 @@ import type {
   AttendanceRecord,
   AuthUser,
   BiometricDevice,
+  BrandKey,
   Employee,
   LeaveRequest,
+  OrganizationSummary,
   PayrollRun,
   SaaSPlan,
   Shift,
@@ -45,13 +55,53 @@ function extractToken(req: express.Request): string | undefined {
     return auth.slice(7).trim();
   }
   const xToken = req.headers['x-session-token'];
-  if (typeof xToken === 'string') return xToken.trim();
+  if (typeof xToken === 'string' && xToken.trim()) return xToken.trim();
+  const cookies = parseCookieHeader(req.headers.cookie);
+  if (cookies[SESSION_COOKIE_NAME]) return cookies[SESSION_COOKIE_NAME];
   return undefined;
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, token: string): void {
+  const isHttps =
+    req.secure ||
+    String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https');
+  const maxAge = Math.floor(SESSION_IDLE_TIMEOUT_MS / 1000);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAge}`,
+  ];
+  if (isHttps) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: express.Request, res: express.Response): void {
+  const isHttps =
+    req.secure ||
+    String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https');
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+  ];
+  if (isHttps) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 interface AuthedRequest extends express.Request {
   authUser?: AuthUser;
   sessionToken?: string;
+  activeTenantId?: string;
 }
 
 function requireAuth(req: AuthedRequest, res: express.Response, next: express.NextFunction) {
@@ -67,6 +117,10 @@ function requireAuth(req: AuthedRequest, res: express.Response, next: express.Ne
   }
   req.authUser = check.session.user;
   req.sessionToken = token;
+  req.activeTenantId =
+    check.session.user.role === 'vendor'
+      ? check.session.activeTenantId || check.session.user.tenantId || 'tenant-1'
+      : check.session.user.tenantId || 'tenant-1';
   next();
 }
 
@@ -77,6 +131,34 @@ function requireAuthority(req: AuthedRequest, res: express.Response, next: expre
   next();
 }
 
+function buildOrgSummaries(db: ErpDatabase): OrganizationSummary[] {
+  return db.tenants.map((t) => {
+    const nazim = db.users.find(
+      (u) => (u.tenantId || 'tenant-1') === t.id && u.role === 'super_admin'
+    );
+    const empCount = db.employees.filter((e) => (e.tenantId || 'tenant-1') === t.id).length;
+    const deviceCount = db.devices.filter((d) => (d.tenantId || 'tenant-1') === t.id).length;
+    return {
+      id: t.id,
+      institutionName: t.institutionName,
+      subdomain: t.subdomain,
+      brand: t.brand,
+      saasPlan: t.saasPlan,
+      licenseExpiry: t.licenseExpiry,
+      licenseStatus: t.licenseStatus,
+      branches: t.branches,
+      institutionAddress: t.institutionAddress,
+      institutionPhone: t.institutionPhone,
+      institutionEmail: t.institutionEmail,
+      nazimUsername: nazim?.username,
+      nazimDisplayName: nazim?.displayName,
+      nazimIssuedPassword: nazim?.issuedPassword,
+      employeeCount: empCount,
+      deviceCount,
+    };
+  });
+}
+
 function parseUniversalPunchLines(rawText: string): Array<{ biometricId: string; date: string; time: string }> {
   const results: Array<{ biometricId: string; date: string; time: string }> = [];
   const lines = rawText
@@ -85,28 +167,22 @@ function parseUniversalPunchLines(rawText: string): Array<{ biometricId: string;
     .filter((l) => l.length > 0 && !l.startsWith('#'));
 
   for (const line of lines) {
-    // Skip header lines
     if (/^(biometric|emp|user|id|pin|enroll)/i.test(line) && /(date|time|punch)/i.test(line)) {
       continue;
     }
 
-    // Support CSV, TSV, DAT (tab or multi-space separated)
     const parts = line.includes(',')
       ? line.split(',').map((s) => unsanitizeCsvValue(s.trim()))
       : line.split(/[\t;]+|\s{2,}|\s+/).map((s) => unsanitizeCsvValue(s.trim()));
 
     if (parts.length < 2) continue;
 
-    // Pattern 1: BioID, YYYY-MM-DD HH:MM(:SS)
-    // Pattern 2: BioID, YYYY-MM-DD, HH:MM(:SS)
-    // Pattern 3: BioID, DD/MM/YYYY, HH:MM
     const bioId = parts[0].replace(/^0+/, '') || parts[0];
     let dateStr = '';
     let timeStr = '';
 
     for (let i = 1; i < parts.length; i++) {
       const token = parts[i];
-      // Combined datetime: 2026-11-22 08:42:10 or 2026-11-22T08:42:10
       const combinedMatch = token.match(/^(\d{4}-\d{2}-\d{2})[T\s]+(\d{2}:\d{2})(?::\d{2})?/);
       if (combinedMatch) {
         dateStr = combinedMatch[1];
@@ -142,7 +218,6 @@ async function startServer() {
   app.use(express.json({ limit: '5mb' }));
   app.use(express.urlencoded({ extended: true }));
 
-  // OWASP baseline security headers (compatible with preview iframe)
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -150,13 +225,16 @@ async function startServer() {
     next();
   });
 
-  // Public minimal white-label brand info for Login portals
-  app.get('/api/public/brand', (_req, res) => {
+  // Public minimal white-label brand info matched by subdomain/Host
+  app.get('/api/public/brand', (req, res) => {
     const db = getDb();
+    const rawHost = String(req.query.host || req.headers.host || '').split(':')[0].toLowerCase();
+    const matched =
+      db.tenants.find((t) => t.subdomain.toLowerCase() === rawHost) || db.tenants[0] || db.tenant;
     res.json({
-      brand: db.tenant.brand,
-      subdomain: db.tenant.subdomain,
-      institutionName: db.tenant.institutionName,
+      brand: matched.brand,
+      subdomain: matched.subdomain,
+      institutionName: matched.institutionName,
     });
   });
 
@@ -210,6 +288,28 @@ async function startServer() {
       });
     }
 
+    const tenantId = found.tenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
+
+    if (found.role !== 'vendor' && (tenant.licenseStatus === 'On Hold' || tenant.licenseStatus === 'Suspended')) {
+      appendAuditLog(
+        db,
+        found.username,
+        found.role,
+        'LOGIN_BLOCKED_LICENSE',
+        'Auth',
+        ip,
+        `Login blocked: ${tenant.institutionName} subscription is ${tenant.licenseStatus}`,
+        'Warning',
+        tenantId
+      );
+      saveDb(db);
+      return res.status(403).json({
+        error: `Account ${tenant.licenseStatus}: Your institution subscription for "${tenant.institutionName}" is currently ${tenant.licenseStatus}. Please contact Techno Evident billing support.`,
+        licenseStatus: tenant.licenseStatus,
+      });
+    }
+
     clearFailedAttempts('user', cleanUser);
     found.lastLoginAt = new Date().toISOString();
 
@@ -219,10 +319,13 @@ async function startServer() {
       displayName: found.displayName,
       role: found.role,
       portal: 'user',
+      tenantId,
       branch: found.branch,
     };
 
     const session = createSession(authUser, ip);
+    setSessionCookie(req, res, session.token);
+
     appendAuditLog(
       db,
       found.username,
@@ -231,11 +334,12 @@ async function startServer() {
       'Auth',
       ip,
       `Authority portal login successful (${found.role})`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
 
-    res.json({ token: session.token, user: authUser, tenant: db.tenant });
+    res.json({ token: session.token, user: authUser, tenant });
   });
 
   // Route 2 Login: Employee / Teacher Self-Service (/login)
@@ -263,9 +367,15 @@ async function startServer() {
     }
 
     const db = getDb();
+    const rawHost = String(req.headers.host || '').split(':')[0].toLowerCase();
+    const hostTenant = db.tenants.find((t) => t.subdomain.toLowerCase() === rawHost);
+
     const emp = db.employees.find(
-      (e) => e.employeeId.toUpperCase() === cleanId && e.status === 'Active'
-    );
+      (e) =>
+        e.employeeId.toUpperCase() === cleanId &&
+        e.status === 'Active' &&
+        (!hostTenant || (e.tenantId || 'tenant-1') === hostTenant.id)
+    ) || db.employees.find((e) => e.employeeId.toUpperCase() === cleanId && e.status === 'Active');
 
     const validCred =
       emp && (emp.phone === cleanCred || (emp.portalPin && emp.portalPin === cleanCred));
@@ -293,13 +403,25 @@ async function startServer() {
       });
     }
 
+    const tenantId = emp.tenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
+
+    if (tenant.licenseStatus === 'On Hold' || tenant.licenseStatus === 'Suspended') {
+      return res.status(403).json({
+        error: `Portal ${tenant.licenseStatus}: Access for "${tenant.institutionName}" is paused. Please contact your institution administration or Techno Evident.`,
+        licenseStatus: tenant.licenseStatus,
+      });
+    }
+
     clearFailedAttempts('login', cleanId);
+
     const authUser: AuthUser = {
       id: emp.id,
       username: emp.employeeId,
       displayName: emp.name,
       role: 'employee',
       portal: 'login',
+      tenantId,
       employeeId: emp.employeeId,
       department: emp.department,
       designation: emp.designation,
@@ -307,6 +429,8 @@ async function startServer() {
     };
 
     const session = createSession(authUser, ip);
+    setSessionCookie(req, res, session.token);
+
     appendAuditLog(
       db,
       emp.employeeId,
@@ -315,11 +439,12 @@ async function startServer() {
       'SelfService',
       ip,
       `Employee self-service login (${emp.name})`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
 
-    res.json({ token: session.token, user: authUser, tenant: db.tenant });
+    res.json({ token: session.token, user: authUser, tenant });
   });
 
   app.post('/api/auth/forgot-password', (req, res) => {
@@ -342,7 +467,8 @@ async function startServer() {
     );
     saveDb(db);
     res.json({
-      message: 'Password reset request logged securely. Please contact your Super Admin (Nazim) or Techno Evident support.',
+      message:
+        'Password reset request logged securely. Please contact your Super Admin (Nazim) or Techno Evident support.',
     });
   });
 
@@ -358,38 +484,61 @@ async function startServer() {
         'Auth',
         ip,
         'User signed out cleanly',
-        'Info'
+        'Info',
+        req.activeTenantId || 'tenant-1'
       );
       saveDb(db);
     }
     destroySession(req.sessionToken);
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
     const db = getDb();
-    res.json({ user: req.authUser, tenant: db.tenant });
+    const tenant = getTenantById(db, req.activeTenantId);
+    res.json({ user: req.authUser, tenant });
   });
 
-  // Bootstrap all data scoped to role & plan
+  // Bootstrap all data scoped to active tenant, role & plan
   app.get('/api/bootstrap', requireAuth, (req: AuthedRequest, res) => {
     const db = getDb();
     const user = req.authUser!;
-    const caps = getPlanCapabilities(db.tenant.saasPlan);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
+    if (user.role !== 'vendor' && (tenant.licenseStatus === 'On Hold' || tenant.licenseStatus === 'Suspended')) {
+      return res.status(403).json({
+        error: `Subscription ${tenant.licenseStatus}: "${tenant.institutionName}" portal access is temporarily paused. Please contact Techno Evident billing.`,
+        code: 'SUBSCRIPTION_HOLD',
+        licenseStatus: tenant.licenseStatus,
+      });
+    }
+    const caps = getPlanCapabilities(tenant.saasPlan);
+
+    const tShifts = db.shifts.filter((s) => (s.tenantId || 'tenant-1') === tenantId);
+    const tEmployees = db.employees.filter((e) => (e.tenantId || 'tenant-1') === tenantId);
+    const tDevices = db.devices.filter((d) => (d.tenantId || 'tenant-1') === tenantId);
+    const tAttendance = db.attendance.filter((a) => (a.tenantId || 'tenant-1') === tenantId);
+    const tCorrections = db.corrections.filter((c) => (c.tenantId || 'tenant-1') === tenantId);
+    const tLeaves = db.leaves.filter((l) => (l.tenantId || 'tenant-1') === tenantId);
+    const tWorkReports = db.workReports.filter((w) => (w.tenantId || 'tenant-1') === tenantId);
+    const tPayrollRuns = db.payrollRuns.filter((p) => (p.tenantId || 'tenant-1') === tenantId);
+    const tAuditLogs = db.auditLogs.filter((l) => (l.tenantId || 'tenant-1') === tenantId);
+    const tUsers = db.users.filter((u) => (u.tenantId || 'tenant-1') === tenantId);
 
     if (user.portal === 'login' && user.employeeId) {
-      const emp = db.employees.find((e) => e.employeeId === user.employeeId);
+      const emp = tEmployees.find((e) => e.employeeId === user.employeeId);
       return res.json({
-        tenant: db.tenant,
+        tenant,
         capabilities: caps,
         employee: emp,
-        shifts: db.shifts,
-        attendance: db.attendance.filter((a) => a.employeeId === user.employeeId),
-        leaves: db.leaves.filter((l) => l.employeeId === user.employeeId),
+        shifts: tShifts,
+        attendance: tAttendance.filter((a) => a.employeeId === user.employeeId),
+        leaves: tLeaves.filter((l) => l.employeeId === user.employeeId),
         workReports: caps.dailyWorkReports
-          ? db.workReports.filter((w) => w.employeeId === user.employeeId)
+          ? tWorkReports.filter((w) => w.employeeId === user.employeeId)
           : [],
-        payrollRuns: db.payrollRuns.map((run) => ({
+        payrollRuns: tPayrollRuns.map((run) => ({
           ...run,
           items: run.items.filter((i) => i.employeeId === user.employeeId),
         })),
@@ -397,20 +546,21 @@ async function startServer() {
     }
 
     res.json({
-      tenant: db.tenant,
+      tenant,
       capabilities: caps,
-      shifts: db.shifts,
-      employees: db.employees,
-      devices: caps.biometricIntegration ? db.devices : [],
-      attendance: db.attendance,
-      corrections: caps.attendanceCorrections ? db.corrections : [],
-      leaves: caps.leaveManagement ? db.leaves : [],
-      workReports: caps.dailyWorkReports ? db.workReports : [],
-      payrollRuns: db.payrollRuns,
-      auditLogs: db.auditLogs,
+      organizations: user.role === 'vendor' ? buildOrgSummaries(db) : undefined,
+      shifts: tShifts,
+      employees: tEmployees,
+      devices: caps.biometricIntegration ? tDevices : [],
+      attendance: tAttendance,
+      corrections: caps.attendanceCorrections ? tCorrections : [],
+      leaves: caps.leaveManagement ? tLeaves : [],
+      workReports: caps.dailyWorkReports ? tWorkReports : [],
+      payrollRuns: tPayrollRuns,
+      auditLogs: tAuditLogs,
       staffAccounts:
         user.role === 'vendor' || user.role === 'super_admin'
-          ? db.users.map((u) => ({
+          ? tUsers.map((u) => ({
               id: u.id,
               username: u.username,
               displayName: u.displayName,
@@ -423,12 +573,270 @@ async function startServer() {
     });
   });
 
-  // Supreme Vendor Admin: Update Tenant Brand, Plan Tier, License, Nazim Credentials
+  // =========================================================================
+  // SUPREME VENDOR: MULTI-ORGANIZATION CLIENT ONBOARDING & MANAGEMENT
+  // =========================================================================
+  app.get('/api/organizations', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+    if (req.authUser!.role !== 'vendor') {
+      return res.status(403).json({ error: 'Only Supreme Vendor Admin can access organization directory.' });
+    }
+    const db = getDb();
+    res.json({ organizations: buildOrgSummaries(db) });
+  });
+
+  app.post('/api/organizations', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+    if (req.authUser!.role !== 'vendor') {
+      return res.status(403).json({ error: 'Only Supreme Vendor Admin can create client organizations.' });
+    }
+    const db = getDb();
+    const body = req.body as {
+      institutionName?: string;
+      subdomain?: string;
+      brand?: BrandKey;
+      saasPlan?: SaaSPlan;
+      licenseExpiry?: string;
+      licenseStatus?: TenantConfig['licenseStatus'];
+      branches?: string[];
+      institutionAddress?: string;
+      institutionPhone?: string;
+      institutionEmail?: string;
+      nazimUsername?: string;
+      nazimDisplayName?: string;
+      nazimPassword?: string;
+    };
+
+    const instName = (body.institutionName || '').trim();
+    const subdomain = (body.subdomain || '').trim().toLowerCase();
+    const nazimUser = (body.nazimUsername || '').trim();
+    const nazimPass = (body.nazimPassword || '').trim();
+
+    if (!instName || !subdomain || !nazimUser || nazimPass.length < 6) {
+      return res.status(400).json({
+        error: 'Institution name, subdomain, Nazim username, and password (min 6 chars) are required.',
+      });
+    }
+    if (db.tenants.some((t) => t.subdomain.toLowerCase() === subdomain)) {
+      return res.status(409).json({ error: 'Subdomain already registered to another organization.' });
+    }
+    if (db.users.some((u) => u.username.toLowerCase() === nazimUser.toLowerCase())) {
+      return res.status(409).json({ error: 'Nazim username is already in use.' });
+    }
+
+    const orgId = `org-${crypto.randomUUID().slice(0, 6)}`;
+    const branches =
+      Array.isArray(body.branches) && body.branches.length > 0
+        ? body.branches.map((b) => b.trim()).filter(Boolean)
+        : ['Main Campus'];
+
+    const newTenant = createDefaultTenant({
+      id: orgId,
+      institutionName: instName,
+      subdomain,
+      brand: body.brand || 'TaleemPro',
+      saasPlan: body.saasPlan || 'Premium',
+      licenseExpiry: body.licenseExpiry || '2027-03-31',
+      licenseStatus: body.licenseStatus || 'Active',
+      branches,
+      institutionAddress: body.institutionAddress || '',
+      institutionPhone: body.institutionPhone || '',
+      institutionEmail: body.institutionEmail || `admin@${subdomain}`,
+    });
+
+    db.tenants.push(newTenant);
+
+    db.users.push({
+      id: `usr-${crypto.randomUUID().slice(0, 6)}`,
+      tenantId: orgId,
+      username: nazimUser,
+      displayName: (body.nazimDisplayName || `${instName} (Nazim)`).trim(),
+      role: 'super_admin',
+      passwordHash: hashSecret(nazimPass).hash,
+      issuedPassword: nazimPass,
+      branch: branches[0] || 'Main Campus',
+      active: true,
+    });
+
+    db.shifts.push({
+      id: `shift-${crypto.randomUUID().slice(0, 6)}`,
+      tenantId: orgId,
+      name: 'Morning Shift',
+      code: 'MRN-01',
+      startTime: '08:30',
+      endTime: '15:30',
+      graceMinutes: 10,
+      breakMinutes: 30,
+      halfDayHours: 3.5,
+      fullDayHours: 7,
+      branch: branches[0] || 'Main Campus',
+    });
+
+    appendAuditLog(
+      db,
+      req.authUser!.username,
+      req.authUser!.role,
+      'ORGANIZATION_CREATED',
+      'Supreme Vendor',
+      getClientIp(req),
+      `Created client organization "${instName}" (${subdomain}, ${newTenant.saasPlan}) with Nazim "${nazimUser}"`,
+      'Warning',
+      orgId
+    );
+    saveDb(db);
+    res.json({ organization: buildOrgSummaries(db).find((o) => o.id === orgId) });
+  });
+
+  app.put('/api/organizations/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+    if (req.authUser!.role !== 'vendor') {
+      return res.status(403).json({ error: 'Only Supreme Vendor Admin can edit client organizations.' });
+    }
+    const db = getDb();
+    const target = db.tenants.find((t) => t.id === req.params.id);
+    if (!target) return res.status(404).json({ error: 'Organization not found.' });
+
+    const body = req.body as Partial<TenantConfig> & {
+      nazimUsername?: string;
+      nazimDisplayName?: string;
+      nazimNewPassword?: string;
+      nazimPassword?: string;
+    };
+
+    if (body.institutionName && body.institutionName.trim()) {
+      target.institutionName = body.institutionName.trim();
+    }
+    if (body.subdomain && body.subdomain.trim()) {
+      const nextSub = body.subdomain.trim().toLowerCase();
+      if (db.tenants.some((t) => t.id !== target.id && t.subdomain.toLowerCase() === nextSub)) {
+        return res.status(409).json({ error: 'Subdomain already belongs to another organization.' });
+      }
+      target.subdomain = nextSub;
+    }
+    if (body.brand) target.brand = body.brand;
+    if (body.saasPlan) target.saasPlan = body.saasPlan;
+    if (body.licenseExpiry) target.licenseExpiry = body.licenseExpiry;
+    if (body.licenseStatus) target.licenseStatus = body.licenseStatus;
+    if (body.institutionAddress !== undefined) target.institutionAddress = body.institutionAddress;
+    if (body.institutionPhone !== undefined) target.institutionPhone = body.institutionPhone;
+    if (body.institutionEmail !== undefined) target.institutionEmail = body.institutionEmail;
+    if (Array.isArray(body.branches) && body.branches.length > 0) {
+      target.branches = body.branches.map((b) => b.trim()).filter(Boolean);
+    }
+    if (body.leavePolicy) {
+      target.leavePolicy = { ...defaultLeavePolicy(target.leavePolicy), ...body.leavePolicy };
+    }
+    if (target.id === 'tenant-1') {
+      db.tenant = target;
+    }
+
+    const nazim = db.users.find(
+      (u) => (u.tenantId || 'tenant-1') === target.id && u.role === 'super_admin'
+    );
+    const nextPass = (body.nazimNewPassword || body.nazimPassword || '').trim();
+    if (nazim) {
+      if (body.nazimUsername && body.nazimUsername.trim()) {
+        const nextU = body.nazimUsername.trim();
+        if (db.users.some((u) => u.id !== nazim.id && u.username.toLowerCase() === nextU.toLowerCase())) {
+          return res.status(409).json({ error: 'Nazim username already exists.' });
+        }
+        nazim.username = nextU;
+      }
+      if (body.nazimDisplayName && body.nazimDisplayName.trim()) {
+        nazim.displayName = body.nazimDisplayName.trim();
+      }
+      if (nextPass.length >= 6) {
+        nazim.passwordHash = hashSecret(nextPass).hash;
+        nazim.issuedPassword = nextPass;
+      }
+    }
+
+    appendAuditLog(
+      db,
+      req.authUser!.username,
+      req.authUser!.role,
+      'ORGANIZATION_UPDATED',
+      'Supreme Vendor',
+      getClientIp(req),
+      `Updated organization "${target.institutionName}" (${target.subdomain}, ${target.saasPlan})`,
+      'Warning',
+      target.id
+    );
+    saveDb(db);
+    res.json({ organization: buildOrgSummaries(db).find((o) => o.id === target.id), tenant: target });
+  });
+
+  app.post('/api/organizations/:id/switch', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+    if (req.authUser!.role !== 'vendor') {
+      return res.status(403).json({ error: 'Only Supreme Vendor Admin can switch organizations.' });
+    }
+    const db = getDb();
+    const target = db.tenants.find((t) => t.id === req.params.id);
+    if (!target) return res.status(404).json({ error: 'Organization not found.' });
+
+    setSessionTenant(req.sessionToken, target.id);
+    appendAuditLog(
+      db,
+      req.authUser!.username,
+      req.authUser!.role,
+      'ORGANIZATION_SWITCHED',
+      'Supreme Vendor',
+      getClientIp(req),
+      `Switched active workspace to "${target.institutionName}" (${target.id})`,
+      'Info',
+      target.id
+    );
+    saveDb(db);
+    res.json({ ok: true, tenant: target });
+  });
+
+  app.delete('/api/organizations/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+    if (req.authUser!.role !== 'vendor') {
+      return res.status(403).json({ error: 'Only Supreme Vendor Admin can delete organizations.' });
+    }
+    if (req.params.id === 'tenant-1') {
+      return res.status(400).json({ error: 'Primary platform organization cannot be deleted.' });
+    }
+    const db = getDb();
+    const target = db.tenants.find((t) => t.id === req.params.id);
+    if (!target) return res.status(404).json({ error: 'Organization not found.' });
+
+    const orgId = target.id;
+    db.tenants = db.tenants.filter((t) => t.id !== orgId);
+    db.users = db.users.filter((u) => (u.tenantId || 'tenant-1') !== orgId || u.role === 'vendor');
+    db.shifts = db.shifts.filter((s) => (s.tenantId || 'tenant-1') !== orgId);
+    db.employees = db.employees.filter((e) => (e.tenantId || 'tenant-1') !== orgId);
+    db.devices = db.devices.filter((d) => (d.tenantId || 'tenant-1') !== orgId);
+    db.attendance = db.attendance.filter((a) => (a.tenantId || 'tenant-1') !== orgId);
+    db.corrections = db.corrections.filter((c) => (c.tenantId || 'tenant-1') !== orgId);
+    db.leaves = db.leaves.filter((l) => (l.tenantId || 'tenant-1') !== orgId);
+    db.workReports = db.workReports.filter((w) => (w.tenantId || 'tenant-1') !== orgId);
+    db.payrollRuns = db.payrollRuns.filter((p) => (p.tenantId || 'tenant-1') !== orgId);
+
+    if (req.activeTenantId === orgId) {
+      setSessionTenant(req.sessionToken, 'tenant-1');
+    }
+
+    appendAuditLog(
+      db,
+      req.authUser!.username,
+      req.authUser!.role,
+      'ORGANIZATION_DELETED',
+      'Supreme Vendor',
+      getClientIp(req),
+      `Deleted client organization "${target.institutionName}" (${orgId})`,
+      'Critical',
+      'tenant-1'
+    );
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
+  // Supreme Vendor Admin: Update Active Tenant Brand, Plan Tier, License, Institution Profile, Nazim Credentials
   app.put('/api/tenant', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     if (req.authUser!.role !== 'vendor') {
       return res.status(403).json({ error: 'Only Supreme Vendor Admin can modify licensing & SaaS plans.' });
     }
     const db = getDb();
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
     const ip = getClientIp(req);
     const {
       brand,
@@ -436,28 +844,47 @@ async function startServer() {
       subdomain,
       licenseExpiry,
       licenseStatus,
+      institutionName,
+      institutionAddress,
+      institutionPhone,
+      institutionEmail,
+      branches,
       nazimUsername,
       nazimDisplayName,
       nazimNewPassword,
+      nazimPassword,
     } = req.body as Partial<TenantConfig> & {
       nazimUsername?: string;
       nazimDisplayName?: string;
       nazimNewPassword?: string;
+      nazimPassword?: string;
     };
 
-    const prevPlan = db.tenant.saasPlan;
-    if (brand) db.tenant.brand = brand;
-    if (saasPlan) db.tenant.saasPlan = saasPlan as SaaSPlan;
-    if (subdomain) db.tenant.subdomain = subdomain.trim();
-    if (licenseExpiry) db.tenant.licenseExpiry = licenseExpiry;
-    if (licenseStatus) db.tenant.licenseStatus = licenseStatus;
+    const prevPlan = tenant.saasPlan;
+    if (brand) tenant.brand = brand;
+    if (saasPlan) tenant.saasPlan = saasPlan as SaaSPlan;
+    if (subdomain && subdomain.trim()) tenant.subdomain = subdomain.trim().toLowerCase();
+    if (licenseExpiry) tenant.licenseExpiry = licenseExpiry;
+    if (licenseStatus) tenant.licenseStatus = licenseStatus;
+    if (institutionName && institutionName.trim()) tenant.institutionName = institutionName.trim();
+    if (institutionAddress !== undefined) tenant.institutionAddress = institutionAddress;
+    if (institutionPhone !== undefined) tenant.institutionPhone = institutionPhone;
+    if (institutionEmail !== undefined) tenant.institutionEmail = institutionEmail;
+    if (Array.isArray(branches) && branches.length > 0) {
+      tenant.branches = branches.map((b) => b.trim()).filter(Boolean);
+    }
+    if (tenant.id === 'tenant-1') db.tenant = tenant;
 
-    const nazim = db.users.find((u) => u.role === 'super_admin');
+    const nazim = db.users.find(
+      (u) => (u.tenantId || 'tenant-1') === tenantId && u.role === 'super_admin'
+    );
+    const nextTenantPass = (nazimNewPassword || nazimPassword || '').trim();
     if (nazim) {
       if (nazimUsername && nazimUsername.trim()) nazim.username = nazimUsername.trim();
       if (nazimDisplayName && nazimDisplayName.trim()) nazim.displayName = nazimDisplayName.trim();
-      if (nazimNewPassword && nazimNewPassword.trim().length >= 6) {
-        nazim.passwordHash = hashSecret(nazimNewPassword.trim()).hash;
+      if (nextTenantPass.length >= 6) {
+        nazim.passwordHash = hashSecret(nextTenantPass).hash;
+        nazim.issuedPassword = nextTenantPass;
       }
     }
 
@@ -468,11 +895,12 @@ async function startServer() {
       'TENANT_PLAN_UPDATED',
       'Supreme Vendor',
       ip,
-      `Brand=${db.tenant.brand}, Plan=${prevPlan}->${db.tenant.saasPlan}, Subdomain=${db.tenant.subdomain}, Expiry=${db.tenant.licenseExpiry}`,
-      'Warning'
+      `Org=${tenant.institutionName}, Brand=${tenant.brand}, Plan=${prevPlan}->${tenant.saasPlan}, Subdomain=${tenant.subdomain}, Expiry=${tenant.licenseExpiry}`,
+      'Warning',
+      tenantId
     );
     saveDb(db);
-    res.json({ tenant: db.tenant, capabilities: getPlanCapabilities(db.tenant.saasPlan) });
+    res.json({ tenant, capabilities: getPlanCapabilities(tenant.saasPlan) });
   });
 
   // Super Admin (Nazim) / Vendor: Institution & Statutory Payroll Rules & Geofence
@@ -481,25 +909,31 @@ async function startServer() {
       return res.status(403).json({ error: 'Super Admin (Nazim) privileges required.' });
     }
     const db = getDb();
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
     const ip = getClientIp(req);
     const payload = req.body as Partial<TenantConfig>;
 
-    if (payload.institutionName) db.tenant.institutionName = payload.institutionName;
-    if (payload.institutionAddress !== undefined) db.tenant.institutionAddress = payload.institutionAddress;
-    if (payload.institutionPhone !== undefined) db.tenant.institutionPhone = payload.institutionPhone;
-    if (payload.institutionEmail !== undefined) db.tenant.institutionEmail = payload.institutionEmail;
+    if (payload.institutionName) tenant.institutionName = payload.institutionName;
+    if (payload.institutionAddress !== undefined) tenant.institutionAddress = payload.institutionAddress;
+    if (payload.institutionPhone !== undefined) tenant.institutionPhone = payload.institutionPhone;
+    if (payload.institutionEmail !== undefined) tenant.institutionEmail = payload.institutionEmail;
     if (payload.branches && Array.isArray(payload.branches)) {
-      db.tenant.branches = payload.branches.filter((b) => b.trim().length > 0);
+      tenant.branches = payload.branches.filter((b) => b.trim().length > 0);
     }
     if (payload.geofence) {
-      db.tenant.geofence = { ...db.tenant.geofence, ...payload.geofence };
+      tenant.geofence = { ...tenant.geofence, ...payload.geofence };
     }
     if (payload.payrollRules) {
-      db.tenant.payrollRules = { ...db.tenant.payrollRules, ...payload.payrollRules };
+      tenant.payrollRules = { ...tenant.payrollRules, ...payload.payrollRules };
+    }
+    if (payload.leavePolicy) {
+      tenant.leavePolicy = { ...defaultLeavePolicy(tenant.leavePolicy), ...payload.leavePolicy };
     }
     if (typeof payload.whatsappEnabled === 'boolean') {
-      db.tenant.whatsappEnabled = payload.whatsappEnabled;
+      tenant.whatsappEnabled = payload.whatsappEnabled;
     }
+    if (tenant.id === 'tenant-1') db.tenant = tenant;
 
     appendAuditLog(
       db,
@@ -509,10 +943,11 @@ async function startServer() {
       'Settings',
       ip,
       'Updated institution profile, statutory payroll percentages, or GPS geofence rules.',
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
-    res.json({ tenant: db.tenant });
+    res.json({ tenant });
   });
 
   // Role-based Admin / Manager Accounts
@@ -528,6 +963,7 @@ async function startServer() {
       password: string;
     };
     const db = getDb();
+    const tenantId = req.activeTenantId || 'tenant-1';
     if (!username || !password || password.length < 6) {
       return res.status(400).json({ error: 'Username and password (min 6 chars) required.' });
     }
@@ -536,6 +972,7 @@ async function startServer() {
     }
     const newUser = {
       id: `usr-${crypto.randomUUID().slice(0, 6)}`,
+      tenantId,
       username: username.trim(),
       displayName: (displayName || username).trim(),
       role: role === 'manager' ? ('manager' as const) : ('admin' as const),
@@ -552,7 +989,8 @@ async function startServer() {
       'Settings',
       getClientIp(req),
       `Created ${newUser.role} account "${newUser.username}"`,
-      'Warning'
+      'Warning',
+      tenantId
     );
     saveDb(db);
     res.json({
@@ -570,12 +1008,26 @@ async function startServer() {
       return res.status(403).json({ error: 'Forbidden.' });
     }
     const db = getDb();
-    const target = db.users.find((u) => u.id === req.params.id);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const target = db.users.find(
+      (u) => u.id === req.params.id && (u.tenantId || 'tenant-1') === tenantId
+    );
     if (!target || target.role === 'vendor') {
       return res.status(404).json({ error: 'Account not found.' });
     }
-    const { active, newPassword } = req.body as { active?: boolean; newPassword?: string };
+    const { active, newPassword, displayName, role, branch } = req.body as {
+      active?: boolean;
+      newPassword?: string;
+      displayName?: string;
+      role?: 'super_admin' | 'admin' | 'manager';
+      branch?: string;
+    };
     if (typeof active === 'boolean') target.active = active;
+    if (displayName && displayName.trim()) target.displayName = displayName.trim();
+    if (branch && branch.trim()) target.branch = branch.trim();
+    if (role && target.role !== 'super_admin' && (role === 'admin' || role === 'manager')) {
+      target.role = role;
+    }
     if (newPassword && newPassword.trim().length >= 6) {
       target.passwordHash = hashSecret(newPassword.trim()).hash;
     }
@@ -586,8 +1038,9 @@ async function startServer() {
       'STAFF_ACCOUNT_UPDATED',
       'Settings',
       getClientIp(req),
-      `Updated account "${target.username}" (active=${target.active})`,
-      'Info'
+      `Updated account "${target.username}" (active=${target.active}, branch=${target.branch})`,
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json({ ok: true });
@@ -596,15 +1049,25 @@ async function startServer() {
   // Employees CRUD + TaleemPro CSV Import
   app.post('/api/employees', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
     const body = req.body as Partial<Employee>;
     if (!body.name || !body.employeeId) {
       return res.status(400).json({ error: 'Employee ID and Name are required.' });
     }
-    if (db.employees.some((e) => e.employeeId.toUpperCase() === body.employeeId!.toUpperCase())) {
+    if (
+      db.employees.some(
+        (e) =>
+          (e.tenantId || 'tenant-1') === tenantId &&
+          e.employeeId.toUpperCase() === body.employeeId!.toUpperCase()
+      )
+    ) {
       return res.status(409).json({ error: 'Employee ID already exists.' });
     }
-    const emp: Employee = {
+    const tShifts = db.shifts.filter((s) => (s.tenantId || 'tenant-1') === tenantId);
+    const emp: Employee & { tenantId?: string } = {
       id: `emp-${crypto.randomUUID().slice(0, 6)}`,
+      tenantId,
       employeeId: body.employeeId.trim().toUpperCase(),
       name: body.name.trim(),
       guardianName: (body.guardianName || '').trim(),
@@ -613,8 +1076,8 @@ async function startServer() {
       email: (body.email || '').trim(),
       department: (body.department || 'General').trim(),
       designation: (body.designation || 'Staff').trim(),
-      branch: (body.branch || db.tenant.branches[0] || 'Main Campus').trim(),
-      shiftId: body.shiftId || db.shifts[0]?.id || 'shift-morning',
+      branch: (body.branch || tenant.branches[0] || 'Main Campus').trim(),
+      shiftId: body.shiftId || tShifts[0]?.id || 'shift-morning',
       monthlySalary: Number(body.monthlySalary) || 20000,
       biometricId: (body.biometricId || '').trim(),
       bankName: (body.bankName || '').trim(),
@@ -636,7 +1099,8 @@ async function startServer() {
       'Employees',
       getClientIp(req),
       `Added employee ${emp.employeeId} (${emp.name})`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json(emp);
@@ -644,9 +1108,40 @@ async function startServer() {
 
   app.put('/api/employees/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
-    const idx = db.employees.findIndex((e) => e.id === req.params.id);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const idx = db.employees.findIndex(
+      (e) => e.id === req.params.id && (e.tenantId || 'tenant-1') === tenantId
+    );
     if (idx === -1) return res.status(404).json({ error: 'Employee not found.' });
-    db.employees[idx] = { ...db.employees[idx], ...req.body, id: db.employees[idx].id };
+    const existing = db.employees[idx];
+    const body = req.body as Partial<Employee>;
+    db.employees[idx] = {
+      ...existing,
+      name: body.name !== undefined ? String(body.name).trim() : existing.name,
+      guardianName: body.guardianName !== undefined ? String(body.guardianName).trim() : existing.guardianName,
+      gender: body.gender || existing.gender,
+      phone: body.phone !== undefined ? String(body.phone).trim() : existing.phone,
+      email: body.email !== undefined ? String(body.email).trim() : existing.email,
+      department: body.department !== undefined ? String(body.department).trim() : existing.department,
+      designation: body.designation !== undefined ? String(body.designation).trim() : existing.designation,
+      branch: body.branch !== undefined ? String(body.branch).trim() : existing.branch,
+      shiftId: body.shiftId !== undefined ? body.shiftId : existing.shiftId,
+      monthlySalary: body.monthlySalary !== undefined ? Number(body.monthlySalary) : existing.monthlySalary,
+      biometricId: body.biometricId !== undefined ? String(body.biometricId).trim() : existing.biometricId,
+      bankName: body.bankName !== undefined ? String(body.bankName).trim() : existing.bankName,
+      accountNo: body.accountNo !== undefined ? String(body.accountNo).trim() : existing.accountNo,
+      ifsc: body.ifsc !== undefined ? String(body.ifsc).trim().toUpperCase() : existing.ifsc,
+      pan: body.pan !== undefined ? String(body.pan).trim().toUpperCase() : existing.pan,
+      uan: body.uan !== undefined ? String(body.uan).trim() : existing.uan,
+      academicYear: body.academicYear !== undefined ? String(body.academicYear).trim() : existing.academicYear,
+      status: body.status === 'Inactive' ? 'Inactive' : body.status === 'Active' ? 'Active' : existing.status,
+      portalPin:
+        body.portalPin !== undefined && String(body.portalPin).trim()
+          ? String(body.portalPin).trim()
+          : existing.portalPin,
+      id: existing.id,
+      tenantId,
+    };
     appendAuditLog(
       db,
       req.authUser!.username,
@@ -654,8 +1149,9 @@ async function startServer() {
       'EMPLOYEE_UPDATED',
       'Employees',
       getClientIp(req),
-      `Updated employee ${db.employees[idx].employeeId}`,
-      'Info'
+      `Updated employee ${db.employees[idx].employeeId} (${db.employees[idx].name})`,
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json(db.employees[idx]);
@@ -663,7 +1159,10 @@ async function startServer() {
 
   app.delete('/api/employees/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
-    const emp = db.employees.find((e) => e.id === req.params.id);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const emp = db.employees.find(
+      (e) => e.id === req.params.id && (e.tenantId || 'tenant-1') === tenantId
+    );
     if (!emp) return res.status(404).json({ error: 'Employee not found.' });
     db.employees = db.employees.filter((e) => e.id !== req.params.id);
     appendAuditLog(
@@ -674,7 +1173,8 @@ async function startServer() {
       'Employees',
       getClientIp(req),
       `Removed employee ${emp.employeeId} (${emp.name})`,
-      'Warning'
+      'Warning',
+      tenantId
     );
     saveDb(db);
     res.json({ ok: true });
@@ -683,7 +1183,9 @@ async function startServer() {
   // TaleemPro CSV Bulk Importer (Standard+)
   app.post('/api/employees/import-csv', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
-    const caps = getPlanCapabilities(db.tenant.saasPlan);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
+    const caps = getPlanCapabilities(tenant.saasPlan);
     if (!caps.taleemProCsv) {
       return res.status(403).json({ error: 'TaleemPro CSV Import requires Standard Plan or higher.' });
     }
@@ -695,6 +1197,7 @@ async function startServer() {
       return res.status(400).json({ error: 'CSV must include header row and at least one data row.' });
     }
 
+    const tShifts = db.shifts.filter((s) => (s.tenantId || 'tenant-1') === tenantId);
     let imported = 0;
     let updated = 0;
     for (let i = 1; i < lines.length; i++) {
@@ -722,16 +1225,19 @@ async function startServer() {
       ] = cols;
 
       const matchedShift =
-        db.shifts.find(
+        tShifts.find(
           (s) =>
             s.code.toLowerCase() === (shiftNameOrCode || '').toLowerCase() ||
             s.name.toLowerCase().includes((shiftNameOrCode || '').toLowerCase())
-        ) || db.shifts[0];
+        ) || tShifts[0];
 
       const cleanEmpId = empId.trim().toUpperCase();
-      const existingIdx = db.employees.findIndex((e) => e.employeeId === cleanEmpId);
-      const record: Employee = {
+      const existingIdx = db.employees.findIndex(
+        (e) => (e.tenantId || 'tenant-1') === tenantId && e.employeeId === cleanEmpId
+      );
+      const record: Employee & { tenantId?: string } = {
         id: existingIdx >= 0 ? db.employees[existingIdx].id : `emp-${crypto.randomUUID().slice(0, 6)}`,
+        tenantId,
         employeeId: cleanEmpId,
         name: name.trim(),
         guardianName: (guardianName || '').trim(),
@@ -740,7 +1246,7 @@ async function startServer() {
         email: (email || '').trim(),
         department: (department || 'General').trim(),
         designation: (designation || 'Faculty').trim(),
-        branch: db.tenant.branches[0] || 'Main Campus',
+        branch: tenant.branches[0] || 'Main Campus',
         shiftId: matchedShift?.id || 'shift-morning',
         monthlySalary: Number(monthlySalaryStr) || 25000,
         biometricId: (biometricId || '').trim(),
@@ -772,21 +1278,29 @@ async function startServer() {
       'Employees',
       getClientIp(req),
       `Imported ${imported} new and updated ${updated} existing staff records via TaleemPro CSV`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
-    res.json({ imported, updated, employees: db.employees });
+    res.json({
+      imported,
+      updated,
+      employees: db.employees.filter((e) => (e.tenantId || 'tenant-1') === tenantId),
+    });
   });
 
   // Shifts CRUD
   app.post('/api/shifts', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
     const s = req.body as Partial<Shift>;
     if (!s.name || !s.startTime || !s.endTime) {
       return res.status(400).json({ error: 'Shift name, start time, and end time are required.' });
     }
-    const newShift: Shift = {
+    const newShift: Shift & { tenantId?: string } = {
       id: `shift-${crypto.randomUUID().slice(0, 6)}`,
+      tenantId,
       name: s.name.trim(),
       code: (s.code || s.name.slice(0, 3).toUpperCase() + '-01').trim(),
       startTime: s.startTime,
@@ -795,7 +1309,7 @@ async function startServer() {
       breakMinutes: Number(s.breakMinutes ?? 30),
       halfDayHours: Number(s.halfDayHours ?? 4),
       fullDayHours: Number(s.fullDayHours ?? 8),
-      branch: s.branch || db.tenant.branches[0] || 'Main Campus',
+      branch: s.branch || tenant.branches[0] || 'Main Campus',
     };
     db.shifts.push(newShift);
     appendAuditLog(
@@ -806,7 +1320,8 @@ async function startServer() {
       'Shifts',
       getClientIp(req),
       `Created shift ${newShift.name} (${newShift.startTime}-${newShift.endTime})`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json(newShift);
@@ -814,16 +1329,48 @@ async function startServer() {
 
   app.put('/api/shifts/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
-    const idx = db.shifts.findIndex((s) => s.id === req.params.id);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const idx = db.shifts.findIndex(
+      (s) => s.id === req.params.id && (s.tenantId || 'tenant-1') === tenantId
+    );
     if (idx === -1) return res.status(404).json({ error: 'Shift not found.' });
-    db.shifts[idx] = { ...db.shifts[idx], ...req.body, id: db.shifts[idx].id };
+    const cur = db.shifts[idx];
+    const body = req.body as Partial<Shift>;
+    db.shifts[idx] = {
+      ...cur,
+      name: body.name !== undefined ? String(body.name).trim() : cur.name,
+      code: body.code !== undefined ? String(body.code).trim() : cur.code,
+      startTime: body.startTime !== undefined ? body.startTime : cur.startTime,
+      endTime: body.endTime !== undefined ? body.endTime : cur.endTime,
+      graceMinutes: body.graceMinutes !== undefined ? Number(body.graceMinutes) : cur.graceMinutes,
+      breakMinutes: body.breakMinutes !== undefined ? Number(body.breakMinutes) : cur.breakMinutes,
+      halfDayHours: body.halfDayHours !== undefined ? Number(body.halfDayHours) : cur.halfDayHours,
+      fullDayHours: body.fullDayHours !== undefined ? Number(body.fullDayHours) : cur.fullDayHours,
+      branch: body.branch !== undefined ? body.branch : cur.branch,
+      id: cur.id,
+      tenantId,
+    };
+    appendAuditLog(
+      db,
+      req.authUser!.username,
+      req.authUser!.role,
+      'SHIFT_UPDATED',
+      'Shifts',
+      getClientIp(req),
+      `Updated shift ${db.shifts[idx].name} (${db.shifts[idx].startTime}-${db.shifts[idx].endTime})`,
+      'Info',
+      tenantId
+    );
     saveDb(db);
     res.json(db.shifts[idx]);
   });
 
   app.delete('/api/shifts/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
-    db.shifts = db.shifts.filter((s) => s.id !== req.params.id);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    db.shifts = db.shifts.filter(
+      (s) => !(s.id === req.params.id && (s.tenantId || 'tenant-1') === tenantId)
+    );
     saveDb(db);
     res.json({ ok: true });
   });
@@ -831,6 +1378,7 @@ async function startServer() {
   // Attendance: Manual entry
   app.post('/api/attendance/manual', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
+    const tenantId = req.activeTenantId || 'tenant-1';
     const { employeeId, date, signIn, signOut, status } = req.body as {
       employeeId: string;
       date: string;
@@ -838,14 +1386,19 @@ async function startServer() {
       signOut: string | null;
       status?: AttendanceRecord['status'];
     };
-    const emp = db.employees.find((e) => e.employeeId === employeeId);
+    const emp = db.employees.find(
+      (e) => (e.tenantId || 'tenant-1') === tenantId && e.employeeId === employeeId
+    );
     if (!emp) return res.status(404).json({ error: 'Employee not found.' });
     const shift = db.shifts.find((s) => s.id === emp.shiftId);
     const metrics = computeAttendanceMetrics(signIn, signOut, shift, shift?.breakMinutes || 0);
 
-    const existingIdx = db.attendance.findIndex((a) => a.employeeId === employeeId && a.date === date);
-    const record: AttendanceRecord = {
+    const existingIdx = db.attendance.findIndex(
+      (a) => (a.tenantId || 'tenant-1') === tenantId && a.employeeId === employeeId && a.date === date
+    );
+    const record: AttendanceRecord & { tenantId?: string } = {
       id: existingIdx >= 0 ? db.attendance[existingIdx].id : `att-${crypto.randomUUID().slice(0, 6)}`,
+      tenantId,
       employeeId: emp.employeeId,
       employeeName: emp.name,
       biometricId: emp.biometricId,
@@ -872,7 +1425,8 @@ async function startServer() {
       'Attendance',
       getClientIp(req),
       `Marked ${emp.employeeId} as ${record.status} on ${date}`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json(record);
@@ -881,7 +1435,9 @@ async function startServer() {
   // Attendance Corrections with Audit Log (Standard+)
   app.post('/api/attendance/correction', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
-    const caps = getPlanCapabilities(db.tenant.saasPlan);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
+    const caps = getPlanCapabilities(tenant.saasPlan);
     if (!caps.attendanceCorrections) {
       return res.status(403).json({ error: 'Attendance corrections require Standard Plan or higher.' });
     }
@@ -891,7 +1447,9 @@ async function startServer() {
       newSignOut: string | null;
       reason: string;
     };
-    const att = db.attendance.find((a) => a.id === attendanceId);
+    const att = db.attendance.find(
+      (a) => a.id === attendanceId && (a.tenantId || 'tenant-1') === tenantId
+    );
     if (!att) return res.status(404).json({ error: 'Attendance record not found.' });
     if (!reason || reason.trim().length < 3) {
       return res.status(400).json({ error: 'Correction reason is required for audit compliance.' });
@@ -902,6 +1460,7 @@ async function startServer() {
 
     const correction = {
       id: `cor-${crypto.randomUUID().slice(0, 6)}`,
+      tenantId,
       attendanceId: att.id,
       employeeId: att.employeeId,
       employeeName: att.employeeName,
@@ -931,7 +1490,8 @@ async function startServer() {
       'Attendance',
       getClientIp(req),
       `Corrected ${att.employeeId} (${att.date}): ${correction.oldSignIn || '--'}-${correction.oldSignOut || '--'} -> ${newSignIn || '--'}-${newSignOut || '--'} | Reason: ${reason}`,
-      'Warning'
+      'Warning',
+      tenantId
     );
     saveDb(db);
     res.json({ attendance: att, correction });
@@ -940,14 +1500,18 @@ async function startServer() {
   // GPS Geofenced Self Check-In/Out & Break Timer (Premium)
   app.post('/api/attendance/gps-checkin', requireAuth, (req: AuthedRequest, res) => {
     const db = getDb();
-    const caps = getPlanCapabilities(db.tenant.saasPlan);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
+    const caps = getPlanCapabilities(tenant.saasPlan);
     if (!caps.gpsGeofencedSelfCheckIn) {
       return res.status(403).json({ error: 'GPS Geofenced Self Check-In requires Premium Plan.' });
     }
 
     const empId = req.authUser!.employeeId;
     if (!empId) return res.status(403).json({ error: 'Employee profile required.' });
-    const emp = db.employees.find((e) => e.employeeId === empId);
+    const emp = db.employees.find(
+      (e) => (e.tenantId || 'tenant-1') === tenantId && e.employeeId === empId
+    );
     if (!emp) return res.status(404).json({ error: 'Employee record not found.' });
 
     const { action, latitude, longitude } = req.body as {
@@ -956,7 +1520,7 @@ async function startServer() {
       longitude?: number;
     };
 
-    const geo = db.tenant.geofence;
+    const geo = tenant.geofence;
     let distanceMeters = 0;
     if (geo.enabled && (action === 'checkin' || action === 'checkout')) {
       if (typeof latitude !== 'number' || typeof longitude !== 'number') {
@@ -977,7 +1541,9 @@ async function startServer() {
     const nowHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
     const shift = db.shifts.find((s) => s.id === emp.shiftId);
 
-    let att = db.attendance.find((a) => a.employeeId === emp.employeeId && a.date === todayStr);
+    let att = db.attendance.find(
+      (a) => (a.tenantId || 'tenant-1') === tenantId && a.employeeId === emp.employeeId && a.date === todayStr
+    );
 
     if (action === 'checkin') {
       if (att && att.signIn) {
@@ -986,6 +1552,7 @@ async function startServer() {
       const metrics = computeAttendanceMetrics(nowHHMM, null, shift, 0);
       att = {
         id: `att-${crypto.randomUUID().slice(0, 6)}`,
+        tenantId,
         employeeId: emp.employeeId,
         employeeName: emp.name,
         biometricId: emp.biometricId,
@@ -1047,7 +1614,8 @@ async function startServer() {
       'SelfService',
       getClientIp(req),
       `GPS ${action} for ${emp.name} at ${nowHHMM} (${distanceMeters}m from geofence center)`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json({ attendance: att, distanceMeters });
@@ -1056,27 +1624,36 @@ async function startServer() {
   // Leave Requests (Standard+)
   app.post('/api/leaves', requireAuth, (req: AuthedRequest, res) => {
     const db = getDb();
-    const caps = getPlanCapabilities(db.tenant.saasPlan);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
+    const caps = getPlanCapabilities(tenant.saasPlan);
     if (!caps.leaveManagement) {
       return res.status(403).json({ error: 'Leave Management requires Standard Plan or higher.' });
     }
-    const { employeeId, leaveType, fromDate, toDate, reason } = req.body as {
+    const { employeeId, leaveType, fromDate, toDate, reason, status: initialStatus } = req.body as {
       employeeId?: string;
       leaveType: LeaveRequest['leaveType'];
       fromDate: string;
       toDate: string;
       reason: string;
+      status?: LeaveRequest['status'];
     };
     const targetEmpId = req.authUser!.portal === 'login' ? req.authUser!.employeeId! : employeeId;
-    const emp = db.employees.find((e) => e.employeeId === targetEmpId);
+    const emp = db.employees.find(
+      (e) => (e.tenantId || 'tenant-1') === tenantId && e.employeeId === targetEmpId
+    );
     if (!emp) return res.status(404).json({ error: 'Employee not found.' });
 
     const d1 = new Date(fromDate);
     const d2 = new Date(toDate);
     const days = Math.max(1, Math.round((d2.getTime() - d1.getTime()) / 86400000) + 1);
 
-    const reqObj: LeaveRequest = {
+    const status =
+      req.authUser!.portal === 'user' && initialStatus === 'Approved' ? 'Approved' : 'Pending';
+
+    const reqObj: LeaveRequest & { tenantId?: string } = {
       id: `lv-${crypto.randomUUID().slice(0, 6)}`,
+      tenantId,
       employeeId: emp.employeeId,
       employeeName: emp.name,
       department: emp.department,
@@ -1085,8 +1662,10 @@ async function startServer() {
       toDate,
       days,
       reason: (reason || '').trim(),
-      status: 'Pending',
+      status,
       appliedAt: new Date().toISOString(),
+      reviewedBy: status === 'Approved' ? req.authUser!.username : undefined,
+      reviewedAt: status === 'Approved' ? new Date().toISOString() : undefined,
     };
     db.leaves.unshift(reqObj);
     appendAuditLog(
@@ -1096,8 +1675,9 @@ async function startServer() {
       'LEAVE_APPLIED',
       'Leaves',
       getClientIp(req),
-      `${emp.name} applied for ${days} day(s) ${reqObj.leaveType} leave`,
-      'Info'
+      `${emp.name} recorded for ${days} day(s) ${reqObj.leaveType} leave (${status})`,
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json(reqObj);
@@ -1105,7 +1685,10 @@ async function startServer() {
 
   app.put('/api/leaves/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
-    const lv = db.leaves.find((l) => l.id === req.params.id);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const lv = db.leaves.find(
+      (l) => l.id === req.params.id && (l.tenantId || 'tenant-1') === tenantId
+    );
     if (!lv) return res.status(404).json({ error: 'Leave request not found.' });
     const { status } = req.body as { status: 'Approved' | 'Rejected' };
     lv.status = status;
@@ -1120,26 +1703,55 @@ async function startServer() {
       'Leaves',
       getClientIp(req),
       `${status} leave request for ${lv.employeeName} (${lv.fromDate} to ${lv.toDate})`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json(lv);
   });
 
+  app.delete('/api/leaves/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const lv = db.leaves.find(
+      (l) => l.id === req.params.id && (l.tenantId || 'tenant-1') === tenantId
+    );
+    if (!lv) return res.status(404).json({ error: 'Leave request not found.' });
+    db.leaves = db.leaves.filter((l) => l.id !== req.params.id);
+    appendAuditLog(
+      db,
+      req.authUser!.username,
+      req.authUser!.role,
+      'LEAVE_DELETED',
+      'Leaves',
+      getClientIp(req),
+      `Deleted leave record for ${lv.employeeName} (${lv.fromDate} to ${lv.toDate})`,
+      'Warning',
+      tenantId
+    );
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
   // Daily Work Reports (Premium)
   app.post('/api/work-reports', requireAuth, (req: AuthedRequest, res) => {
     const db = getDb();
-    const caps = getPlanCapabilities(db.tenant.saasPlan);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
+    const caps = getPlanCapabilities(tenant.saasPlan);
     if (!caps.dailyWorkReports) {
       return res.status(403).json({ error: 'Daily Work Reports require Premium Plan.' });
     }
     const empId = req.authUser!.employeeId || (req.body.employeeId as string);
-    const emp = db.employees.find((e) => e.employeeId === empId);
+    const emp = db.employees.find(
+      (e) => (e.tenantId || 'tenant-1') === tenantId && e.employeeId === empId
+    );
     if (!emp) return res.status(404).json({ error: 'Employee not found.' });
 
     const { date, summary, tasksCompleted, hoursSpent } = req.body as Partial<WorkReport>;
-    const report: WorkReport = {
+    const report: WorkReport & { tenantId?: string } = {
       id: `wr-${crypto.randomUUID().slice(0, 6)}`,
+      tenantId,
       employeeId: emp.employeeId,
       employeeName: emp.name,
       department: emp.department,
@@ -1157,7 +1769,9 @@ async function startServer() {
   // Biometric Devices & Mapping (Advance+)
   app.post('/api/biometric/devices', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
-    const caps = getPlanCapabilities(db.tenant.saasPlan);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
+    const caps = getPlanCapabilities(tenant.saasPlan);
     if (!caps.biometricIntegration) {
       return res.status(403).json({ error: 'Biometric Integration requires Advance Plan or higher.' });
     }
@@ -1165,13 +1779,14 @@ async function startServer() {
     if (!body.deviceName || !body.serialNumber) {
       return res.status(400).json({ error: 'Device name and serial number are required.' });
     }
-    const dev: BiometricDevice = {
+    const dev: BiometricDevice & { tenantId?: string } = {
       id: `dev-${crypto.randomUUID().slice(0, 6)}`,
+      tenantId,
       deviceName: body.deviceName.trim(),
       serialNumber: body.serialNumber.trim().toUpperCase(),
       brand: body.brand || 'eSSL',
       model: (body.model || 'Cloud Terminal').trim(),
-      branch: body.branch || db.tenant.branches[0] || 'Main Campus',
+      branch: body.branch || tenant.branches[0] || 'Main Campus',
       location: (body.location || 'Main Entrance').trim(),
       pushToken: `te_bio_${crypto.randomBytes(6).toString('hex')}`,
       lastSyncAt: null,
@@ -1187,23 +1802,67 @@ async function startServer() {
       'Biometric',
       getClientIp(req),
       `Registered ${dev.brand} ${dev.model} (${dev.serialNumber}) at ${dev.branch}`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json(dev);
   });
 
+  app.put('/api/biometric/devices/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const idx = db.devices.findIndex(
+      (d) => d.id === req.params.id && (d.tenantId || 'tenant-1') === tenantId
+    );
+    if (idx === -1) return res.status(404).json({ error: 'Biometric device not found.' });
+    const cur = db.devices[idx];
+    const body = req.body as Partial<BiometricDevice>;
+    db.devices[idx] = {
+      ...cur,
+      deviceName: body.deviceName !== undefined ? String(body.deviceName).trim() : cur.deviceName,
+      serialNumber:
+        body.serialNumber !== undefined ? String(body.serialNumber).trim().toUpperCase() : cur.serialNumber,
+      brand: body.brand || cur.brand,
+      model: body.model !== undefined ? String(body.model).trim() : cur.model,
+      branch: body.branch !== undefined ? body.branch : cur.branch,
+      location: body.location !== undefined ? String(body.location).trim() : cur.location,
+      status: body.status === 'Offline' ? 'Offline' : body.status === 'Online' ? 'Online' : cur.status,
+      id: cur.id,
+      tenantId,
+    };
+    appendAuditLog(
+      db,
+      req.authUser!.username,
+      req.authUser!.role,
+      'BIOMETRIC_DEVICE_UPDATED',
+      'Biometric',
+      getClientIp(req),
+      `Updated biometric device ${db.devices[idx].deviceName} (${db.devices[idx].serialNumber})`,
+      'Info',
+      tenantId
+    );
+    saveDb(db);
+    res.json(db.devices[idx]);
+  });
+
   app.delete('/api/biometric/devices/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
-    db.devices = db.devices.filter((d) => d.id !== req.params.id);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    db.devices = db.devices.filter(
+      (d) => !(d.id === req.params.id && (d.tenantId || 'tenant-1') === tenantId)
+    );
     saveDb(db);
     res.json({ ok: true });
   });
 
   app.post('/api/biometric/map-employee', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
+    const tenantId = req.activeTenantId || 'tenant-1';
     const { employeeId, biometricId } = req.body as { employeeId: string; biometricId: string };
-    const emp = db.employees.find((e) => e.employeeId === employeeId);
+    const emp = db.employees.find(
+      (e) => (e.tenantId || 'tenant-1') === tenantId && e.employeeId === employeeId
+    );
     if (!emp) return res.status(404).json({ error: 'Employee not found.' });
     emp.biometricId = (biometricId || '').trim();
     appendAuditLog(
@@ -1214,7 +1873,8 @@ async function startServer() {
       'Biometric',
       getClientIp(req),
       `Mapped ${emp.employeeId} (${emp.name}) -> Machine Biometric ID ${emp.biometricId}`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json(emp);
@@ -1223,7 +1883,9 @@ async function startServer() {
   // Method A: Universal Punch Log Importer (.csv, .txt, .dat)
   app.post('/api/biometric/import', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
-    const caps = getPlanCapabilities(db.tenant.saasPlan);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
+    const caps = getPlanCapabilities(tenant.saasPlan);
     if (!caps.biometricIntegration) {
       return res.status(403).json({ error: 'Biometric Punch Log Importer requires Advance Plan or higher.' });
     }
@@ -1237,7 +1899,6 @@ async function startServer() {
       });
     }
 
-    // Group punches by (biometricId, date)
     const grouped = new Map<string, string[]>();
     for (const p of punches) {
       const key = `${p.biometricId}::${p.date}`;
@@ -1247,12 +1908,14 @@ async function startServer() {
     }
 
     let matchedRecords = 0;
-    let unmatchedIds: string[] = [];
+    const unmatchedIds: string[] = [];
 
     for (const [key, times] of grouped.entries()) {
       const [bioId, date] = key.split('::');
       const emp = db.employees.find(
-        (e) => e.biometricId === bioId || e.employeeId.toUpperCase() === bioId.toUpperCase()
+        (e) =>
+          (e.tenantId || 'tenant-1') === tenantId &&
+          (e.biometricId === bioId || e.employeeId.toUpperCase() === bioId.toUpperCase())
       );
       if (!emp) {
         if (!unmatchedIds.includes(bioId)) unmatchedIds.push(bioId);
@@ -1266,10 +1929,11 @@ async function startServer() {
       const metrics = computeAttendanceMetrics(signIn, signOut, shift, shift?.breakMinutes || 0);
 
       const existingIdx = db.attendance.findIndex(
-        (a) => a.employeeId === emp.employeeId && a.date === date
+        (a) => (a.tenantId || 'tenant-1') === tenantId && a.employeeId === emp.employeeId && a.date === date
       );
-      const rec: AttendanceRecord = {
+      const rec: AttendanceRecord & { tenantId?: string } = {
         id: existingIdx >= 0 ? db.attendance[existingIdx].id : `att-${crypto.randomUUID().slice(0, 6)}`,
+        tenantId,
         employeeId: emp.employeeId,
         employeeName: emp.name,
         biometricId: emp.biometricId,
@@ -1293,7 +1957,9 @@ async function startServer() {
     }
 
     if (deviceSerial) {
-      const dev = db.devices.find((d) => d.serialNumber === deviceSerial);
+      const dev = db.devices.find(
+        (d) => (d.tenantId || 'tenant-1') === tenantId && d.serialNumber === deviceSerial
+      );
       if (dev) {
         dev.lastSyncAt = new Date().toISOString();
         dev.totalPunchesSynced += punches.length;
@@ -1309,25 +1975,21 @@ async function startServer() {
       'Biometric',
       getClientIp(req),
       `Imported ${punches.length} raw punches -> ${matchedRecords} attendance records updated`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json({
       totalPunchesParsed: punches.length,
       matchedRecords,
       unmatchedIds,
-      attendance: db.attendance,
+      attendance: db.attendance.filter((a) => (a.tenantId || 'tenant-1') === tenantId),
     });
   });
 
   // Method B: Live Cloud Push Webhook (/api/biometric_push.php)
   app.post('/api/biometric_push.php', (req, res) => {
     const db = getDb();
-    const caps = getPlanCapabilities(db.tenant.saasPlan);
-    if (!caps.biometricIntegration) {
-      return res.status(403).json({ error: 'Biometric Cloud Push API requires Advance Plan or higher.' });
-    }
-
     const { serialNumber, pushToken, biometricId, timestamp } = req.body as {
       serialNumber?: string;
       pushToken?: string;
@@ -1346,8 +2008,17 @@ async function startServer() {
       return res.status(401).json({ error: 'Invalid Biometric Device Serial or Push Token.' });
     }
 
+    const tenantId = device.tenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
+    const caps = getPlanCapabilities(tenant.saasPlan);
+    if (!caps.biometricIntegration) {
+      return res.status(403).json({ error: 'Biometric Cloud Push API requires Advance Plan or higher.' });
+    }
+
     const cleanBioId = String(biometricId || '').trim();
-    const emp = db.employees.find((e) => e.biometricId === cleanBioId);
+    const emp = db.employees.find(
+      (e) => (e.tenantId || 'tenant-1') === tenantId && e.biometricId === cleanBioId
+    );
     if (!emp) {
       return res.status(404).json({ error: `No employee mapped to Biometric ID "${cleanBioId}".` });
     }
@@ -1362,13 +2033,15 @@ async function startServer() {
 
     const shift = db.shifts.find((s) => s.id === emp.shiftId);
     const existingIdx = db.attendance.findIndex(
-      (a) => a.employeeId === emp.employeeId && a.date === dateStr
+      (a) => (a.tenantId || 'tenant-1') === tenantId && a.employeeId === emp.employeeId && a.date === dateStr
     );
 
-    let record: AttendanceRecord;
+    let record: AttendanceRecord & { tenantId?: string };
     if (existingIdx >= 0) {
       const existing = db.attendance[existingIdx];
-      const punches = [...new Set([...(existing.rawPunches || []), ...(existing.signIn ? [existing.signIn] : []), timeStr])].sort();
+      const punches = [
+        ...new Set([...(existing.rawPunches || []), ...(existing.signIn ? [existing.signIn] : []), timeStr]),
+      ].sort();
       const signIn = punches[0];
       const signOut = punches.length > 1 ? punches[punches.length - 1] : null;
       const metrics = computeAttendanceMetrics(signIn, signOut, shift, existing.breakMinutes || 0);
@@ -1389,6 +2062,7 @@ async function startServer() {
       const metrics = computeAttendanceMetrics(timeStr, null, shift, shift?.breakMinutes || 0);
       record = {
         id: `att-${crypto.randomUUID().slice(0, 6)}`,
+        tenantId,
         employeeId: emp.employeeId,
         employeeName: emp.name,
         biometricId: emp.biometricId,
@@ -1421,7 +2095,8 @@ async function startServer() {
       'Biometric',
       getClientIp(req),
       `Live punch for ${emp.name} (BioID ${cleanBioId}) at ${dateStr} ${timeStr} via ${device.brand} ${device.model}`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json({ ok: true, device, attendance: record });
@@ -1430,22 +2105,30 @@ async function startServer() {
   // Payroll Calculation & Workflow
   app.post('/api/payroll/generate', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const tenant = getTenantById(db, tenantId);
     const { month, academicYear } = req.body as { month: string; academicYear?: string };
     if (!month || !/^\d{4}-\d{2}$/.test(month)) {
       return res.status(400).json({ error: 'Valid YYYY-MM month is required.' });
     }
-    const existingIdx = db.payrollRuns.findIndex((p) => p.month === month);
+    const existingIdx = db.payrollRuns.findIndex(
+      (p) => (p.tenantId || 'tenant-1') === tenantId && p.month === month
+    );
     if (existingIdx >= 0 && db.payrollRuns[existingIdx].status === 'Approved') {
       return res.status(400).json({ error: `Payroll for ${month} is already Approved and locked.` });
     }
     const existingItems = existingIdx >= 0 ? db.payrollRuns[existingIdx].items : undefined;
+    const tEmps = db.employees.filter((e) => (e.tenantId || 'tenant-1') === tenantId);
+    const tAtt = db.attendance.filter((a) => (a.tenantId || 'tenant-1') === tenantId);
+    const tLeaves = db.leaves.filter((l) => (l.tenantId || 'tenant-1') === tenantId);
+
     const run = buildPayrollRunObject(
       month,
       academicYear || '2026-2027',
-      db.employees,
-      db.attendance,
-      db.leaves,
-      db.tenant,
+      tEmps,
+      tAtt,
+      tLeaves,
+      tenant,
       req.authUser!.username,
       'Draft',
       existingItems
@@ -1461,7 +2144,8 @@ async function startServer() {
       'Payroll',
       getClientIp(req),
       `Calculated payroll run for ${month} (${run.items.length} employees, Net: ₹${run.totalNetPayable})`,
-      'Info'
+      'Info',
+      tenantId
     );
     saveDb(db);
     res.json(run);
@@ -1469,7 +2153,10 @@ async function startServer() {
 
   app.put('/api/payroll/:id/item', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
-    const run = db.payrollRuns.find((r) => r.id === req.params.id);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const run = db.payrollRuns.find(
+      (r) => r.id === req.params.id && (r.tenantId || 'tenant-1') === tenantId
+    );
     if (!run) return res.status(404).json({ error: 'Payroll run not found.' });
     if (run.status === 'Approved') {
       return res.status(400).json({ error: 'Cannot edit an Approved payroll run.' });
@@ -1504,9 +2191,20 @@ async function startServer() {
 
   app.put('/api/payroll/:id/status', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     const db = getDb();
-    const run = db.payrollRuns.find((r) => r.id === req.params.id);
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const run = db.payrollRuns.find(
+      (r) => r.id === req.params.id && (r.tenantId || 'tenant-1') === tenantId
+    );
     if (!run) return res.status(404).json({ error: 'Payroll run not found.' });
     const { status } = req.body as { status: PayrollRun['status'] };
+    if (
+      run.status === 'Approved' &&
+      status === 'Draft' &&
+      req.authUser!.role !== 'vendor' &&
+      req.authUser!.role !== 'super_admin'
+    ) {
+      return res.status(403).json({ error: 'Only Nazim or Supreme Admin can reopen Approved payroll.' });
+    }
     run.status = status;
     if (status === 'Reviewed') run.reviewedBy = req.authUser!.username;
     if (status === 'Approved') {
@@ -1521,13 +2219,13 @@ async function startServer() {
       'Payroll',
       getClientIp(req),
       `Payroll run ${run.month} transitioned to ${status} (Net ₹${run.totalNetPayable})`,
-      status === 'Approved' ? 'Warning' : 'Info'
+      status === 'Approved' ? 'Warning' : 'Info',
+      tenantId
     );
     saveDb(db);
     res.json(run);
   });
 
-  // Vite middleware in dev, static dist in production
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const vite = await createViteServer({

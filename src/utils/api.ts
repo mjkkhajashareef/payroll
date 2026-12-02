@@ -1,22 +1,13 @@
 import { handleLocalFallbackApi } from './localFallbackApi';
 
-const TOKEN_KEY = 'staffpay_session_token';
+let memorySessionToken: string | null = null;
 
 export function getStoredToken(): string | null {
-  try {
-    return sessionStorage.getItem(TOKEN_KEY);
-  } catch {
-    return null;
-  }
+  return memorySessionToken;
 }
 
 export function setStoredToken(token: string | null): void {
-  try {
-    if (token) sessionStorage.setItem(TOKEN_KEY, token);
-    else sessionStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // ignore storage restriction
-  }
+  memorySessionToken = token;
 }
 
 export class ApiError extends Error {
@@ -46,6 +37,7 @@ export async function apiRequest<T>(
   try {
     const res = await fetch(path, {
       ...options,
+      credentials: 'same-origin',
       headers,
     });
 

@@ -89,7 +89,7 @@ if ($action === 'user-login') {
         }
     }
 
-    $verified = $found && (password_verify($password, $found['password_hash']) || hash_equals(hash('sha256', $password), $found['password_hash']));
+    $verified = $found && verify_password_compat($password, (string)($found['password_hash'] ?? ''));
     if (!$verified) {
         $fail = record_failure($lockKey);
         write_audit_log($username, 'unknown', 'LOGIN_FAILED', 'Auth', $fail['locked'] ? 'Brute-force 15m lockout triggered' : 'Invalid password attempt', $fail['locked'] ? 'Critical' : 'Warning');
@@ -129,7 +129,7 @@ if ($action === 'staff-login') {
         $emp = $stmt->fetch();
     }
 
-    $valid = $emp && ($emp['phone'] === $cred || (!empty($emp['portal_pin_hash']) && password_verify($cred, $emp['portal_pin_hash'])));
+    $valid = $emp && ($emp['phone'] === $cred || (!empty($emp['portal_pin_hash']) && verify_password_compat($cred, (string)$emp['portal_pin_hash'])));
     if (!$valid) {
         $fail = record_failure($lockKey);
         write_audit_log($empId, 'employee', 'STAFF_LOGIN_FAILED', 'Auth', 'Invalid self-service credentials', $fail['locked'] ? 'Critical' : 'Warning');

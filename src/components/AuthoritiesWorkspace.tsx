@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ArrowLeft,
   Building2,
   CalendarCheck,
   Clock,
@@ -16,7 +17,15 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { TRANSLATIONS, type Language } from '../i18n/translations';
+import {
+  TRANSLATIONS,
+  translatePlan,
+  translateRole,
+  translateSource,
+  translateStatus,
+  tx,
+  type Language,
+} from '../i18n/translations';
 import type {
   AttendanceCorrection,
   AttendanceRecord,
@@ -24,6 +33,7 @@ import type {
   BiometricDevice,
   Employee,
   LeaveRequest,
+  OrganizationSummary,
   PayrollRun,
   SecurityAuditLog,
   Shift,
@@ -62,23 +72,25 @@ export type ModuleKey =
   | 'audit';
 
 export const MODULE_PATHS: Record<ModuleKey, string> = {
-  overview: '/user/modules/Overview/index.php',
-  supreme: '/user/modules/Supreme/index.php',
-  settings: '/user/modules/Settings/index.php',
-  employees: '/user/modules/Employees/index.php',
-  shifts: '/user/modules/Shifts/index.php',
-  attendance: '/user/modules/Attendance/index.php',
-  biometric: '/user/modules/Biometric/index.php',
-  leaves: '/user/modules/Leaves/index.php',
-  payroll: '/user/modules/Payroll/index.php',
-  workReports: '/user/modules/WorkReports/index.php',
-  audit: '/user/modules/Audit/index.php',
+  overview: '/user/overview',
+  supreme: '/user/supreme',
+  settings: '/user/settings',
+  employees: '/user/employees',
+  shifts: '/user/shifts',
+  attendance: '/user/attendance',
+  biometric: '/user/biometric',
+  leaves: '/user/leaves',
+  payroll: '/user/payroll',
+  workReports: '/user/work-reports',
+  audit: '/user/audit',
 };
 
 interface AuthoritiesWorkspaceProps {
   user: AuthUser;
   tenant: TenantConfig;
   capabilities: PlanCapabilities;
+  organizations: OrganizationSummary[];
+  onSwitchOrganization: (orgId: string) => Promise<void>;
   shifts: Shift[];
   employees: Employee[];
   devices: BiometricDevice[];
@@ -101,6 +113,8 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
   user,
   tenant,
   capabilities,
+  organizations,
+  onSwitchOrganization,
   shifts,
   employees,
   devices,
@@ -120,6 +134,9 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
 }) => {
   const t = TRANSLATIONS[lang];
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [inspectingClient, setInspectingClient] = useState(false);
+
+  const isVendorMasterMode = user.role === 'vendor' && !inspectingClient;
 
   const todayStr = new Date().toISOString().slice(0, 10);
   const todayAtt = attendance.filter((a) => a.date === todayStr);
@@ -127,6 +144,17 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
   const lateToday = todayAtt.filter((a) => a.lateMinutes > 0).length;
   const pendingLeaves = leaves.filter((l) => l.status === 'Pending').length;
   const latestRun = payrollRuns[0];
+
+  const handleInspectOrganization = async (orgId: string) => {
+    await onSwitchOrganization(orgId);
+    setInspectingClient(true);
+    onSelectModule('overview');
+  };
+
+  const handleExitInspect = () => {
+    setInspectingClient(false);
+    onSelectModule('supreme');
+  };
 
   const navItems: Array<{
     key: ModuleKey;
@@ -137,13 +165,6 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
     requiredPlan?: string;
   }> = [
     {
-      key: 'overview',
-      label: t.dashboard,
-      icon: <LayoutDashboard className="h-4 w-4" />,
-      visible: true,
-      locked: false,
-    },
-    {
       key: 'supreme',
       label: t.supremePanel,
       icon: <Crown className="h-4 w-4" />,
@@ -151,38 +172,45 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
       locked: false,
     },
     {
+      key: 'overview',
+      label: t.dashboard,
+      icon: <LayoutDashboard className="h-4 w-4" />,
+      visible: !isVendorMasterMode,
+      locked: false,
+    },
+    {
       key: 'settings',
       label: t.institutionSettings,
       icon: <Building2 className="h-4 w-4" />,
-      visible: user.role === 'vendor' || user.role === 'super_admin',
+      visible: !isVendorMasterMode && (user.role === 'vendor' || user.role === 'super_admin'),
       locked: false,
     },
     {
       key: 'employees',
       label: t.employees,
       icon: <Users className="h-4 w-4" />,
-      visible: true,
+      visible: !isVendorMasterMode,
       locked: !capabilities.employeeDirectory,
     },
     {
       key: 'shifts',
       label: t.shifts,
       icon: <Clock className="h-4 w-4" />,
-      visible: true,
+      visible: !isVendorMasterMode,
       locked: !capabilities.shiftManagement,
     },
     {
       key: 'attendance',
       label: t.attendance,
       icon: <CalendarCheck className="h-4 w-4" />,
-      visible: true,
+      visible: !isVendorMasterMode,
       locked: !capabilities.manualAttendance,
     },
     {
       key: 'biometric',
       label: t.biometric,
       icon: <Fingerprint className="h-4 w-4" />,
-      visible: true,
+      visible: !isVendorMasterMode,
       locked: !capabilities.biometricIntegration,
       requiredPlan: 'Advance',
     },
@@ -190,7 +218,7 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
       key: 'leaves',
       label: t.leaves,
       icon: <CalendarCheck className="h-4 w-4" />,
-      visible: true,
+      visible: !isVendorMasterMode,
       locked: !capabilities.leaveManagement,
       requiredPlan: 'Standard',
     },
@@ -198,14 +226,14 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
       key: 'payroll',
       label: t.payroll,
       icon: <Receipt className="h-4 w-4" />,
-      visible: true,
+      visible: !isVendorMasterMode,
       locked: !capabilities.basicPayrollAndPayslip,
     },
     {
       key: 'workReports',
       label: t.workReports,
       icon: <FileText className="h-4 w-4" />,
-      visible: true,
+      visible: !isVendorMasterMode,
       locked: !capabilities.dailyWorkReports,
       requiredPlan: 'Premium',
     },
@@ -214,21 +242,30 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
       label: t.auditLogs,
       icon: <ShieldCheck className="h-4 w-4" />,
       visible: true,
-      locked: !capabilities.fullSecurityAuditLog,
+      locked: !isVendorMasterMode && !capabilities.fullSecurityAuditLog,
       requiredPlan: 'Premium',
     },
   ];
 
-  const currentNav = navItems.find((n) => n.key === activeModule);
+  const resolvedActiveModule: ModuleKey =
+    isVendorMasterMode && activeModule !== 'supreme' && activeModule !== 'audit'
+      ? 'supreme'
+      : activeModule;
+
+  const currentNav = navItems.find((n) => n.key === resolvedActiveModule);
 
   const renderLockedNotice = (planNeeded = 'Advance') => (
     <div className="rounded-xl border border-slate-200 bg-white p-10 text-center space-y-3">
       <Lock className="mx-auto h-10 w-10 text-slate-400" />
       <h3 className="text-lg font-bold text-[#072f5e]">
-        {t.lockedByPlan} ({capabilities.plan} Plan)
+        {t.lockedByPlan} ({translatePlan(capabilities.plan, lang)})
       </h3>
       <p className="mx-auto max-w-md text-sm text-slate-500">
-        This module requires the <span className="font-semibold text-[#0077d9]">{planNeeded} Plan</span> or higher. {t.upgradeRequired}
+        {tx(
+          lang,
+          `This module requires the ${planNeeded} Plan or higher. ${t.upgradeRequired}`,
+          `یہ ماڈیول استعمال کرنے کے لیے ${translatePlan(planNeeded as TenantConfig['saasPlan'], lang)} پلان یا اس سے اعلیٰ پلان درکار ہے۔ ${t.upgradeRequired}`
+        )}
       </p>
     </div>
   );
@@ -236,20 +273,31 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
   const SidebarContent = () => (
     <div className="flex h-full flex-col justify-between bg-white border-e border-slate-200">
       <div className="p-4 space-y-5">
-        <BrandMark brand={tenant.brand} />
+        <BrandMark brand={isVendorMasterMode ? 'TaleemPro' : tenant.brand} />
 
-        <div className="rounded-lg border border-slate-200 bg-[#f4f7fb] px-3 py-2.5 text-xs space-y-1">
-          <div className="font-semibold text-[#072f5e] truncate">{tenant.institutionName}</div>
-          <div className="text-slate-500 font-mono text-[11px] truncate">
-            {tenant.subdomain} · {tenant.saasPlan}
+        {isVendorMasterMode ? (
+          <div className="rounded-lg border border-[#0077d9]/30 bg-[#eef4fc] px-3 py-2.5 text-xs space-y-1">
+            <div className="font-bold text-[#072f5e]">
+              {tx(lang, 'Techno Evident Master SaaS', 'ٹیکنو ایویڈنٹ ماسٹر کنسول')}
+            </div>
+            <div className="text-slate-600 font-mono text-[11px]">
+              {tx(lang, `${organizations.length} Client Organizations`, `${organizations.length} کلائنٹ ادارے`)}
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="rounded-lg border border-slate-200 bg-[#f4f7fb] px-3 py-2.5 text-xs space-y-1">
+            <div className="font-semibold text-[#072f5e] truncate">{tenant.institutionName}</div>
+            <div className="text-slate-500 font-mono text-[11px] truncate">
+              {tenant.subdomain} · {translatePlan(tenant.saasPlan, lang)}
+            </div>
+          </div>
+        )}
 
         <nav className="space-y-1">
           {navItems
             .filter((i) => i.visible)
             .map((item) => {
-              const isActive = activeModule === item.key;
+              const isActive = resolvedActiveModule === item.key;
               return (
                 <button
                   key={item.key}
@@ -283,8 +331,8 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
 
       <div className="border-t border-slate-200 p-4 space-y-2 text-xs">
         <div className="font-semibold text-[#072f5e] truncate">{user.displayName}</div>
-        <div className="text-slate-500 font-mono text-[11px]">
-          {user.role} · {user.branch}
+        <div className="text-slate-500 text-[11px]">
+          {translateRole(user.role, lang)} · {user.branch}
         </div>
         <button
           type="button"
@@ -317,7 +365,7 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
               type="button"
               onClick={() => setMobileDrawerOpen(false)}
               className="absolute end-3 top-3 rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
-              aria-label="Close menu"
+              aria-label={tx(lang, 'Close menu', 'مینو بند کریں')}
             >
               <X className="h-4 w-4" />
             </button>
@@ -335,20 +383,25 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
                 type="button"
                 onClick={() => setMobileDrawerOpen(true)}
                 className="rounded-lg border border-slate-200 p-2 text-[#072f5e] lg:hidden cursor-pointer"
-                aria-label="Open navigation"
+                aria-label={tx(lang, 'Open navigation', 'نیویگیشن کھولیں')}
               >
                 <Menu className="h-4 w-4" />
               </button>
               <div className="truncate text-sm font-bold text-[#072f5e]">
-                {tenant.brand} StaffPay <span className="text-slate-400 font-normal">/</span>{' '}
+                {isVendorMasterMode
+                  ? tx(lang, 'Techno StaffPay SaaS', 'ٹیکنو اسٹاف پے SaaS')
+                  : `${tenant.brand} StaffPay`}{' '}
+                <span className="text-slate-400 font-normal">/</span>{' '}
                 <span className="text-[#0077d9]">{currentNav?.label}</span>
               </div>
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <span className="hidden sm:inline text-xs font-medium text-slate-500">
-                {t.activePlan}: <strong className="text-[#072f5e]">{tenant.saasPlan}</strong>
-              </span>
+              {!isVendorMasterMode && (
+                <span className="hidden sm:inline text-xs font-medium text-slate-500">
+                  {t.activePlan}: <strong className="text-[#072f5e]">{translatePlan(tenant.saasPlan, lang)}</strong>
+                </span>
+              )}
               <button
                 type="button"
                 onClick={onToggleLang}
@@ -359,15 +412,37 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Inspect Client Mode Banner for Supreme Admin */}
+          {user.role === 'vendor' && inspectingClient && (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-amber-200 bg-amber-50 px-4 py-2 sm:px-6 text-xs">
+              <div className="font-semibold text-amber-900">
+                {tx(
+                  lang,
+                  `Inspecting Client Workspace: ${tenant.institutionName} (${tenant.subdomain} · ${tenant.saasPlan} Plan)`,
+                  `کلائنٹ ورک اسپیس کا معائنہ: ${tenant.institutionName} (${tenant.subdomain} · ${translatePlan(tenant.saasPlan, lang)} پلان)`
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={handleExitInspect}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#072f5e] px-3 py-1 text-xs font-semibold text-white hover:bg-[#0b3e7a] cursor-pointer"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>{tx(lang, 'Back to Supreme Master Console', 'سپریم ماسٹر کنسول پر واپس جائیں')}</span>
+              </button>
+            </div>
+          )}
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
-          {activeModule === 'overview' && (
+          {resolvedActiveModule === 'overview' && (
             <div className="space-y-6">
               <div>
                 <h1 className="text-2xl font-bold text-[#072f5e]">{tenant.institutionName}</h1>
                 <p className="text-sm text-slate-500">
-                  {tenant.subdomain} · {tenant.brand} StaffPay · {tenant.saasPlan} Plan (Expires {tenant.licenseExpiry})
+                  {tenant.subdomain} · {tenant.brand} StaffPay · {translatePlan(tenant.saasPlan, lang)} (
+                  {tx(lang, `Expires ${tenant.licenseExpiry}`, `میعاد ${tenant.licenseExpiry}`)})
                 </p>
               </div>
 
@@ -407,30 +482,32 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
                   <div className="mt-2 font-mono text-2xl font-bold tabular-nums text-[#18a4d9]">
                     {capabilities.biometricIntegration
                       ? `${devices.filter((d) => d.status === 'Online').length} / ${devices.length}`
-                      : 'Advance+'}
+                      : tx(lang, 'Advance+', 'ایڈوانس پلان+')}
                   </div>
                 </div>
               </div>
 
               <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
                 <div className="border-b border-slate-100 px-5 py-4 flex items-center justify-between">
-                  <h2 className="text-sm font-bold text-[#072f5e]">Latest Attendance Activity</h2>
+                  <h2 className="text-sm font-bold text-[#072f5e]">
+                    {tx(lang, 'Latest Attendance Activity', 'حاضری کی تازہ سرگرمیاں')}
+                  </h2>
                   <button
                     type="button"
                     onClick={() => onSelectModule('attendance')}
                     className="text-xs font-semibold text-[#0077d9] hover:underline cursor-pointer"
                   >
-                    Open Full Register →
+                    {tx(lang, 'Open Full Register →', 'مکمل حاضری رجسٹر کھولیں ←')}
                   </button>
                 </div>
-                <table className="w-full text-left text-xs">
+                <table className="w-full text-start text-xs">
                   <thead className="border-b border-slate-200 bg-slate-50 text-[#072f5e]">
                     <tr>
-                      <th className="px-4 py-3 font-semibold">Date</th>
-                      <th className="px-4 py-3 font-semibold">Employee</th>
-                      <th className="px-4 py-3 font-semibold">Source</th>
-                      <th className="px-4 py-3 font-semibold">Sign-In / Out</th>
-                      <th className="px-4 py-3 font-semibold">Status</th>
+                      <th className="px-4 py-3 font-semibold">{tx(lang, 'Date', 'تاریخ')}</th>
+                      <th className="px-4 py-3 font-semibold">{tx(lang, 'Employee', 'ملازم')}</th>
+                      <th className="px-4 py-3 font-semibold">{tx(lang, 'Source', 'ذریعہ')}</th>
+                      <th className="px-4 py-3 font-semibold">{tx(lang, 'Sign-In / Out', 'آمد / رخصت')}</th>
+                      <th className="px-4 py-3 font-semibold">{tx(lang, 'Status', 'کیفیت')}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -438,11 +515,11 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
                       <tr key={a.id}>
                         <td className="px-4 py-3 font-mono tabular-nums">{a.date}</td>
                         <td className="px-4 py-3 font-semibold text-[#072f5e]">{a.employeeName}</td>
-                        <td className="px-4 py-3 text-slate-500">{a.source}</td>
+                        <td className="px-4 py-3 text-slate-500">{translateSource(a.source, lang)}</td>
                         <td className="px-4 py-3 font-mono tabular-nums">
                           {a.signIn || '--'} → {a.signOut || '--'}
                         </td>
-                        <td className="px-4 py-3 font-semibold">{a.status}</td>
+                        <td className="px-4 py-3 font-semibold">{translateStatus(a.status, lang)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -451,87 +528,108 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
             </div>
           )}
 
-          {activeModule === 'supreme' && user.role === 'vendor' && (
+          {resolvedActiveModule === 'supreme' && user.role === 'vendor' && (
             <SupremeVendorModule
               tenant={tenant}
+              organizations={organizations}
               staffAccounts={staffAccounts}
+              lang={lang}
+              onSwitchOrganization={onSwitchOrganization}
+              onInspectOrganization={handleInspectOrganization}
               onRefresh={onRefresh}
             />
           )}
 
-          {activeModule === 'settings' &&
+          {resolvedActiveModule === 'settings' &&
             (user.role === 'vendor' || user.role === 'super_admin') && (
               <InstitutionSettingsModule
                 tenant={tenant}
                 staffAccounts={staffAccounts}
+                lang={lang}
                 onRefresh={onRefresh}
               />
             )}
 
-          {activeModule === 'employees' && (
+          {resolvedActiveModule === 'employees' && (
             <EmployeesModule
               tenant={tenant}
               capabilities={capabilities}
               employees={employees}
               shifts={shifts}
+              lang={lang}
               onRefresh={onRefresh}
             />
           )}
 
-          {activeModule === 'shifts' && (
-            <ShiftsModule tenant={tenant} shifts={shifts} onRefresh={onRefresh} />
+          {resolvedActiveModule === 'shifts' && (
+            <ShiftsModule
+              tenant={tenant}
+              shifts={shifts}
+              lang={lang}
+              onRefresh={onRefresh}
+            />
           )}
 
-          {activeModule === 'attendance' && (
+          {resolvedActiveModule === 'attendance' && (
             <AttendanceModule
               employees={employees}
               attendance={attendance}
               corrections={corrections}
               capabilities={capabilities}
+              lang={lang}
               onRefresh={onRefresh}
             />
           )}
 
-          {activeModule === 'biometric' &&
+          {resolvedActiveModule === 'biometric' &&
             (capabilities.biometricIntegration ? (
               <BiometricModule
                 tenant={tenant}
                 devices={devices}
                 employees={employees}
                 attendance={attendance}
+                lang={lang}
                 onRefresh={onRefresh}
               />
             ) : (
               renderLockedNotice('Advance')
             ))}
 
-          {activeModule === 'leaves' &&
+          {resolvedActiveModule === 'leaves' &&
             (capabilities.leaveManagement ? (
-              <LeavesModule leaves={leaves} onRefresh={onRefresh} />
+              <LeavesModule
+                tenant={tenant}
+                employees={employees}
+                leaves={leaves}
+                lang={lang}
+                onRefresh={onRefresh}
+              />
             ) : (
               renderLockedNotice('Standard')
             ))}
 
-          {activeModule === 'payroll' && (
+          {resolvedActiveModule === 'payroll' && (
             <PayrollModule
               tenant={tenant}
               capabilities={capabilities}
               employees={employees}
               payrollRuns={payrollRuns}
+              lang={lang}
+              userRole={user.role}
               onRefresh={onRefresh}
             />
           )}
 
-          {activeModule === 'workReports' &&
+          {resolvedActiveModule === 'workReports' &&
             (capabilities.dailyWorkReports ? (
-              <WorkReportsModule workReports={workReports} />
+              <WorkReportsModule workReports={workReports} lang={lang} />
             ) : (
               renderLockedNotice('Premium')
             ))}
 
-          {activeModule === 'audit' &&
-            (capabilities.fullSecurityAuditLog ? (
-              <SecurityAuditModule logs={auditLogs} />
+          {resolvedActiveModule === 'audit' &&
+            (isVendorMasterMode || capabilities.fullSecurityAuditLog ? (
+              <SecurityAuditModule logs={auditLogs} lang={lang} />
             ) : (
               renderLockedNotice('Premium')
             ))}

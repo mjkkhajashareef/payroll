@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import {
+  CheckCircle2,
   Cpu,
+  Edit3,
   FileUp,
   Fingerprint,
   Link2,
@@ -8,8 +10,9 @@ import {
   Plus,
   Radio,
   Trash2,
-  CheckCircle2,
+  X,
 } from 'lucide-react';
+import { translateSource, translateStatus, tx, type Language } from '../../i18n/translations';
 import type {
   AttendanceRecord,
   BiometricBrand,
@@ -25,6 +28,7 @@ interface BiometricModuleProps {
   devices: BiometricDevice[];
   employees: Employee[];
   attendance: AttendanceRecord[];
+  lang: Language;
   onRefresh: () => Promise<void>;
 }
 
@@ -43,6 +47,7 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
   devices,
   employees,
   attendance,
+  lang,
   onRefresh,
 }) => {
   const [activeTab, setActiveTab] = useState<'devices' | 'importer' | 'webhook' | 'mapping'>('devices');
@@ -56,6 +61,18 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
   const [devModel, setDevModel] = useState('');
   const [devBranch, setDevBranch] = useState(tenant.branches[0] || 'Main Campus');
   const [devLocation, setDevLocation] = useState('');
+
+  // Edit device modal
+  const [editingDevice, setEditingDevice] = useState<BiometricDevice | null>(null);
+  const [editDevForm, setEditDevForm] = useState({
+    deviceName: '',
+    serialNumber: '',
+    brand: 'eSSL' as BiometricBrand,
+    model: '',
+    branch: tenant.branches[0] || 'Main Campus',
+    location: '',
+    status: 'Online' as BiometricDevice['status'],
+  });
 
   // Method A: Importer
   const [importDeviceSerial, setImportDeviceSerial] = useState(devices[0]?.serialNumber || '');
@@ -97,10 +114,60 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
       setDevModel('');
       setDevLocation('');
       setShowAddDevice(false);
-      setNotice({ type: 'ok', text: 'Biometric terminal registered with unique Cloud Push Token.' });
+      setNotice({
+        type: 'ok',
+        text: tx(
+          lang,
+          'Biometric terminal registered with unique Cloud Push Token.',
+          'بایومیٹرک مشین منفرد کلاؤڈ پش ٹوکن کے ساتھ رجسٹر ہو گئی۔'
+        ),
+      });
       await onRefresh();
     } catch (err) {
-      setNotice({ type: 'err', text: err instanceof Error ? err.message : 'Failed to register device.' });
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : tx(lang, 'Failed to register device.', 'مشین رجسٹر نہیں ہو سکی۔'),
+      });
+    }
+  };
+
+  const openEditDevice = (dev: BiometricDevice) => {
+    setEditingDevice(dev);
+    setEditDevForm({
+      deviceName: dev.deviceName,
+      serialNumber: dev.serialNumber,
+      brand: dev.brand,
+      model: dev.model,
+      branch: dev.branch,
+      location: dev.location,
+      status: dev.status,
+    });
+  };
+
+  const handleUpdateDevice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingDevice) return;
+    setNotice(null);
+    try {
+      await apiRequest(`/api/biometric/devices/${editingDevice.id}`, {
+        method: 'PUT',
+        body: JSON.stringify(editDevForm),
+      });
+      setEditingDevice(null);
+      setNotice({
+        type: 'ok',
+        text: tx(
+          lang,
+          `Updated biometric terminal "${editDevForm.deviceName}".`,
+          `بایومیٹرک مشین "${editDevForm.deviceName}" اپ ڈیٹ ہو گئی۔`
+        ),
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : tx(lang, 'Failed to update device.', 'مشین اپ ڈیٹ نہیں ہو سکی۔'),
+      });
     }
   };
 
@@ -156,15 +223,23 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
       });
       const warn =
         res.unmatchedIds.length > 0
-          ? ` Unmapped Biometric IDs skipped: ${res.unmatchedIds.join(', ')}.`
+          ? tx(
+              lang,
+              ` Unmapped Biometric IDs skipped: ${res.unmatchedIds.join(', ')}.`,
+              ` غیر میپ شدہ بایومیٹرک آئی ڈیز چھوڑ دی گئیں: ${res.unmatchedIds.join(', ')}۔`
+            )
           : '';
       setNotice({
         type: 'ok',
-        text: `Parsed ${res.totalPunchesParsed} raw punches and updated ${res.matchedRecords} attendance records.${warn}`,
+        text: tx(
+          lang,
+          `Parsed ${res.totalPunchesParsed} raw punches and updated ${res.matchedRecords} attendance records.${warn}`,
+          `${res.totalPunchesParsed} پنچز پڑھے گئے اور ${res.matchedRecords} حاضری ریکارڈ اپ ڈیٹ ہوئے۔${warn}`
+        ),
       });
       await onRefresh();
     } catch (err) {
-      setNotice({ type: 'err', text: err instanceof Error ? err.message : 'Import failed.' });
+      setNotice({ type: 'err', text: err instanceof Error ? err.message : tx(lang, 'Import failed.', 'درآمد ناکام رہی۔') });
     } finally {
       setImportLoading(false);
     }
@@ -196,11 +271,15 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
       setSimResponse(JSON.stringify(res.attendance, null, 2));
       setNotice({
         type: 'ok',
-        text: `Live biometric punch processed for ${res.attendance.employeeName}: Sign-In ${res.attendance.signIn || '--'}, Sign-Out ${res.attendance.signOut || '--'}, Late ${res.attendance.lateMinutes}m, OT ${res.attendance.overtimeMinutes}m.`,
+        text: tx(
+          lang,
+          `Live biometric punch processed for ${res.attendance.employeeName}: Sign-In ${res.attendance.signIn || '--'}, Sign-Out ${res.attendance.signOut || '--'}, Late ${res.attendance.lateMinutes}m, OT ${res.attendance.overtimeMinutes}m.`,
+          `${res.attendance.employeeName} کا لائیو بایومیٹرک پنچ درج: آمد ${res.attendance.signIn || '--'}، رخصت ${res.attendance.signOut || '--'}، تاخیر ${res.attendance.lateMinutes} منٹ، اوور ٹائم ${res.attendance.overtimeMinutes} منٹ۔`
+        ),
       });
       await onRefresh();
     } catch (err) {
-      setNotice({ type: 'err', text: err instanceof Error ? err.message : 'Simulation failed.' });
+      setNotice({ type: 'err', text: err instanceof Error ? err.message : tx(lang, 'Simulation failed.', 'ٹیسٹ ناکام رہا۔') });
     } finally {
       setSimLoading(false);
     }
@@ -214,10 +293,20 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
         method: 'POST',
         body: JSON.stringify({ employeeId, biometricId: bioId }),
       });
-      setNotice({ type: 'ok', text: `Updated Biometric Punch ID mapping for ${employeeId}.` });
+      setNotice({
+        type: 'ok',
+        text: tx(
+          lang,
+          `Updated Biometric Punch ID mapping for ${employeeId}.`,
+          `${employeeId} کی بایومیٹرک پنچ آئی ڈی میپنگ محفوظ ہو گئی۔`
+        ),
+      });
       await onRefresh();
     } catch (err) {
-      setNotice({ type: 'err', text: err instanceof Error ? err.message : 'Mapping update failed.' });
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : tx(lang, 'Mapping update failed.', 'میپنگ اپ ڈیٹ نہیں ہو سکی۔'),
+      });
     }
   };
 
@@ -230,19 +319,20 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-bold text-[#072f5e]">
-            Universal Biometric Machine Integration
+            {tx(lang, 'Universal Biometric Machine Integration', 'یونیورسل بایومیٹرک مشین انٹیگریشن')}
           </h2>
           <p className="text-sm text-slate-500">
-            eSSL · ZKTeco · Matrix · Realtime · BioMax · Hikvision — USB/CSV/DAT Importer & Live Cloud Push API
+            eSSL · ZKTeco · Matrix · Realtime · BioMax · Hikvision —{' '}
+            {tx(lang, 'USB/CSV/DAT Importer & Live Cloud Push API', 'USB/CSV/DAT لاگ امپورٹر اور لائیو کلاؤڈ پش API')}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-white p-1">
           {[
-            { id: 'devices', label: 'Device Registry' },
-            { id: 'importer', label: 'USB / CSV / DAT Importer' },
-            { id: 'webhook', label: 'Cloud Push & Simulator' },
-            { id: 'mapping', label: 'Biometric ID Mapping' },
+            { id: 'devices', label: tx(lang, 'Device Registry', 'رجسٹرڈ مشینیں') },
+            { id: 'importer', label: tx(lang, 'USB / CSV / DAT Importer', 'USB / CSV لاگ امپورٹر') },
+            { id: 'webhook', label: tx(lang, 'Cloud Push & Simulator', 'کلاؤڈ پش اور ٹیسٹ') },
+            { id: 'mapping', label: tx(lang, 'Biometric ID Mapping', 'بایومیٹرک آئی ڈی میپنگ') },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -278,7 +368,8 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <div className="text-xs font-medium text-slate-500">
-              {devices.length} registered biometric terminals · {devices.filter((d) => d.status === 'Online').length} online
+              {devices.length} {tx(lang, 'registered biometric terminals', 'بایومیٹرک مشینیں رجسٹرڈ')} ·{' '}
+              {devices.filter((d) => d.status === 'Online').length} {translateStatus('Online', lang)}
             </div>
             <button
               type="button"
@@ -286,7 +377,7 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#0077d9] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0062b5] cursor-pointer whitespace-nowrap"
             >
               <Plus className="h-4 w-4" />
-              <span>Register Biometric Machine</span>
+              <span>{tx(lang, 'Register Biometric Machine', 'نئی بایومیٹرک مشین رجسٹر کریں')}</span>
             </button>
           </div>
 
@@ -296,17 +387,21 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
               className="rounded-xl border border-slate-200 bg-white p-5 grid grid-cols-1 gap-4 sm:grid-cols-3"
             >
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Device Name</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Device Name', 'مشین کا نام')}
+                </label>
                 <input
                   required
                   value={devName}
                   onChange={(e) => setDevName(e.target.value)}
-                  placeholder="Library Gate Terminal"
+                  placeholder={tx(lang, 'Library Gate Terminal', 'لائبریری گیٹ ٹرمینل')}
                   className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 text-sm text-[#072f5e]"
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Serial Number</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Serial Number', 'سیریل نمبر')}
+                </label>
                 <input
                   required
                   value={devSerial}
@@ -316,7 +411,9 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Brand</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Brand', 'برانڈ / کمپنی')}
+                </label>
                 <select
                   value={devBrand}
                   onChange={(e) => setDevBrand(e.target.value as BiometricBrand)}
@@ -328,7 +425,9 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Model</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Model', 'ماڈل')}
+                </label>
                 <input
                   value={devModel}
                   onChange={(e) => setDevModel(e.target.value)}
@@ -337,7 +436,9 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Branch</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Branch', 'برانچ')}
+                </label>
                 <select
                   value={devBranch}
                   onChange={(e) => setDevBranch(e.target.value)}
@@ -349,11 +450,13 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Physical Location</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Physical Location', 'نصب کرنے کی جگہ')}
+                </label>
                 <input
                   value={devLocation}
                   onChange={(e) => setDevLocation(e.target.value)}
-                  placeholder="Ground Floor Reception"
+                  placeholder={tx(lang, 'Ground Floor Reception', 'گراؤنڈ فلور ریسپشن')}
                   className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 text-sm text-[#072f5e]"
                 />
               </div>
@@ -363,30 +466,30 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                   onClick={() => setShowAddDevice(false)}
                   className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 cursor-pointer"
                 >
-                  Cancel
+                  {tx(lang, 'Cancel', 'منسوخ کریں')}
                 </button>
                 <button
                   type="submit"
                   className="rounded-lg bg-[#0077d9] px-4 py-2 text-xs font-semibold text-white cursor-pointer"
                 >
-                  Save Device
+                  {tx(lang, 'Save Device', 'مشین محفوظ کریں')}
                 </button>
               </div>
             </form>
           )}
 
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-            <table className="w-full text-left text-xs">
+            <table className="w-full text-start text-xs">
               <thead className="border-b border-slate-200 bg-slate-50 text-[#072f5e]">
                 <tr>
-                  <th className="px-4 py-3 font-semibold">Device & Brand</th>
-                  <th className="px-4 py-3 font-semibold">Serial Number</th>
-                  <th className="px-4 py-3 font-semibold">Branch / Location</th>
-                  <th className="px-4 py-3 font-semibold">API Push Token</th>
-                  <th className="px-4 py-3 font-semibold">Last Sync</th>
-                  <th className="px-4 py-3 font-semibold text-right">Punches</th>
-                  <th className="px-4 py-3 font-semibold">Status</th>
-                  <th className="px-4 py-3 font-semibold text-right">Action</th>
+                  <th className="px-4 py-3 font-semibold">{tx(lang, 'Device & Brand', 'مشین اور برانڈ')}</th>
+                  <th className="px-4 py-3 font-semibold">{tx(lang, 'Serial Number', 'سیریل نمبر')}</th>
+                  <th className="px-4 py-3 font-semibold">{tx(lang, 'Branch / Location', 'برانچ اور جگہ')}</th>
+                  <th className="px-4 py-3 font-semibold">{tx(lang, 'API Push Token', 'پش ٹوکن')}</th>
+                  <th className="px-4 py-3 font-semibold">{tx(lang, 'Last Sync', 'آخری سنک')}</th>
+                  <th className="px-4 py-3 font-semibold text-end">{tx(lang, 'Punches', 'پنچز')}</th>
+                  <th className="px-4 py-3 font-semibold">{tx(lang, 'Status', 'کیفیت')}</th>
+                  <th className="px-4 py-3 font-semibold text-end">{tx(lang, 'Action', 'اقدامات')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -403,9 +506,9 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                     </td>
                     <td className="px-4 py-3 font-mono text-[11px] text-slate-600">{dev.pushToken}</td>
                     <td className="px-4 py-3 font-mono text-[11px] text-slate-500 tabular-nums">
-                      {dev.lastSyncAt ? dev.lastSyncAt.replace('T', ' ').slice(0, 16) : 'Never'}
+                      {dev.lastSyncAt ? dev.lastSyncAt.replace('T', ' ').slice(0, 16) : tx(lang, 'Never', 'کبھی نہیں')}
                     </td>
-                    <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums">
+                    <td className="px-4 py-3 text-end font-mono font-semibold tabular-nums">
                       {dev.totalPunchesSynced}
                     </td>
                     <td className="px-4 py-3">
@@ -415,18 +518,28 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                         }`}
                       >
                         <Radio className="h-3.5 w-3.5" />
-                        <span>{dev.status}</span>
+                        <span>{translateStatus(dev.status, lang)}</span>
                       </span>
                     </td>
-                    <td className="px-4 py-3 text-right">
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteDevice(dev.id)}
-                        className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
-                        title="Remove Device"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                    <td className="px-4 py-3 text-end">
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => openEditDevice(dev)}
+                          className="rounded p-1.5 text-slate-500 hover:bg-[#eef4fc] hover:text-[#0077d9] cursor-pointer"
+                          title={tx(lang, 'Edit Device', 'ترمیم کریں')}
+                        >
+                          <Edit3 className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteDevice(dev.id)}
+                          className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
+                          title={tx(lang, 'Remove Device', 'حذف کریں')}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -447,7 +560,11 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
               <div className="flex items-center gap-2">
                 <FileUp className="h-5 w-5 text-[#0077d9]" />
                 <h3 className="text-base font-bold text-[#072f5e]">
-                  Method A — Universal Punch Log Importer (.csv / .txt / .dat)
+                  {tx(
+                    lang,
+                    'Method A — Universal Punch Log Importer (.csv / .txt / .dat)',
+                    'طریقہ اول — یونیورسل پنچ لاگ امپورٹر (.csv / .txt / .dat)'
+                  )}
                 </h3>
               </div>
               <button
@@ -455,23 +572,29 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                 onClick={loadSamplePunchLog}
                 className="text-xs font-semibold text-[#0077d9] hover:underline cursor-pointer"
               >
-                Load Sample eSSL / ZKTeco Log
+                {tx(lang, 'Load Sample eSSL / ZKTeco Log', 'نمونہ eSSL / ZKTeco لاگ بھریں')}
               </button>
             </div>
 
             <p className="text-xs text-slate-500">
-              Upload USB exports from any eSSL, ZKTeco, Matrix, BioMax, Realtime, or Hikvision device. First punch is automatically matched as Sign-In and last punch as Sign-Out.
+              {tx(
+                lang,
+                'Upload USB exports from any eSSL, ZKTeco, Matrix, BioMax, Realtime, or Hikvision device. First punch is automatically matched as Sign-In and last punch as Sign-Out.',
+                'کسی بھی eSSL، ZKTeco، Matrix، BioMax یا Hikvision مشین کی USB فائل اپ لوڈ کریں۔ پہلا پنچ خودکار آمد اور آخری پنچ رخصت شمار ہوگا۔'
+              )}
             </p>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Source Terminal</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Source Terminal', 'مشین منتخب کریں')}
+                </label>
                 <select
                   value={importDeviceSerial}
                   onChange={(e) => setImportDeviceSerial(e.target.value)}
                   className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 text-sm text-[#072f5e]"
                 >
-                  <option value="USB-OFFLINE">USB Flash Drive Export</option>
+                  <option value="USB-OFFLINE">{tx(lang, 'USB Flash Drive Export', 'یو ایس بی فلیش ڈرائیو')}</option>
                   {devices.map((d) => (
                     <option key={d.id} value={d.serialNumber}>
                       {d.deviceName} ({d.serialNumber})
@@ -481,7 +604,7 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#072f5e] mb-1">
-                  Upload .csv / .txt / .dat File
+                  {tx(lang, 'Upload .csv / .txt / .dat File', '.csv / .txt / .dat فائل اپ لوڈ کریں')}
                 </label>
                 <input
                   type="file"
@@ -494,7 +617,7 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
 
             <div>
               <label className="block text-xs font-semibold text-[#072f5e] mb-1">
-                Raw Punch Log Data (BiometricID, Date, Time)
+                {tx(lang, 'Raw Punch Log Data (BiometricID, Date, Time)', 'خام پنچ لاگ ڈیٹا (BiometricID, Date, Time)')}
               </label>
               <textarea
                 rows={8}
@@ -512,12 +635,18 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
               className="inline-flex items-center gap-2 rounded-lg bg-[#0077d9] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#0062b5] disabled:opacity-60 cursor-pointer"
             >
               <FileUp className="h-4 w-4" />
-              <span>{importLoading ? 'Processing Punches...' : 'Parse & Sync to Attendance'}</span>
+              <span>
+                {importLoading
+                  ? tx(lang, 'Processing Punches...', 'پنچز پراسیس ہو رہے ہیں...')
+                  : tx(lang, 'Parse & Sync to Attendance', 'پنچز پڑھیں اور حاضری میں محفوظ کریں')}
+              </span>
             </button>
           </form>
 
           <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4 lg:col-span-5">
-            <h3 className="text-base font-bold text-[#072f5e]">Recent Biometric Attendance Sync</h3>
+            <h3 className="text-base font-bold text-[#072f5e]">
+              {tx(lang, 'Recent Biometric Attendance Sync', 'حالیہ بایومیٹرک حاضری سنک')}
+            </h3>
             <div className="divide-y divide-slate-100 text-xs">
               {recentBioLogs.map((log) => (
                 <div key={log.id} className="flex items-center justify-between py-2.5 gap-2">
@@ -526,15 +655,15 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                       {log.employeeName} <span className="font-mono text-slate-400">#{log.biometricId}</span>
                     </div>
                     <div className="text-slate-500">
-                      {log.date} · {log.source}
+                      {log.date} · {translateSource(log.source, lang)}
                     </div>
                   </div>
-                  <div className="text-right font-mono tabular-nums">
+                  <div className="text-end font-mono tabular-nums">
                     <div className="font-semibold text-[#072f5e]">
                       {log.signIn || '--'} → {log.signOut || '--'}
                     </div>
                     <div className="text-slate-500">
-                      {formatMinutesAsHours(log.workingMinutes)} · Late {log.lateMinutes}m · OT {log.overtimeMinutes}m
+                      {formatMinutesAsHours(log.workingMinutes)} · {tx(lang, 'Late', 'تاخیر')} {log.lateMinutes}m · {tx(lang, 'OT', 'اوور ٹائم')} {log.overtimeMinutes}m
                     </div>
                   </div>
                 </div>
@@ -551,13 +680,17 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
             <div className="flex items-center gap-2">
               <Cpu className="h-5 w-5 text-[#0077d9]" />
               <h3 className="text-base font-bold text-[#072f5e]">
-                Method B — Live Cloud Push Webhook Endpoint
+                {tx(lang, 'Method B — Live Cloud Push Webhook Endpoint', 'طریقہ دوم — لائیو کلاؤڈ پش ویب ہک ایڈریس')}
               </h3>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Configure your cloud-enabled eSSL, ZKTeco ADMS, Matrix, or Hikvision device to push real-time attendance events to:
+              {tx(
+                lang,
+                'Configure your cloud-enabled eSSL, ZKTeco ADMS, Matrix, or Hikvision device to push real-time attendance events to:',
+                'اپنی انٹرنیٹ سے جڑی eSSL، ZKTeco، Matrix یا Hikvision مشین کو درج ذیل سرور پتے پر لائیو ڈیٹا بھیجنے کے لیے سیٹ کریں:'
+              )}
             </p>
-            <div className="rounded-lg border border-slate-200 bg-[#072f5e] p-4 font-mono text-xs text-white space-y-2 overflow-x-auto">
+            <div dir="ltr" className="rounded-lg border border-slate-200 bg-[#072f5e] p-4 font-mono text-xs text-white space-y-2 overflow-x-auto">
               <div className="text-[#18a4d9]">POST {window.location.origin}/api/biometric_push.php</div>
               <div className="text-slate-300">Header: X-Device-Token: {devices[0]?.pushToken || 'te_bio_token'}</div>
               <pre className="text-slate-200">{`{
@@ -567,7 +700,11 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
 }`}</pre>
             </div>
             <div className="text-xs text-slate-500">
-              Every incoming webhook verifies the device push token, maps the Biometric ID to the employee shift, computes late minutes & overtime, and writes an immutable entry to the Security Audit Log.
+              {tx(
+                lang,
+                'Every incoming webhook verifies the device push token, maps the Biometric ID to the employee shift, computes late minutes & overtime, and writes an immutable entry to the Security Audit Log.',
+                'ہر آنے والا پنچ ٹوکن کی تصدیق کرتا ہے، ملازم کی شفٹ کے مطابق تاخیر و اوور ٹائم شمار کرتا ہے اور سیکیورٹی آڈٹ لاگ میں اندراج کرتا ہے۔'
+              )}
             </div>
           </div>
 
@@ -578,13 +715,15 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
             <div className="flex items-center gap-2">
               <Fingerprint className="h-5 w-5 text-[#2e9e6b]" />
               <h3 className="text-base font-bold text-[#072f5e]">
-                Simulate Live Biometric Punch
+                {tx(lang, 'Simulate Live Biometric Punch', 'لائیو بایومیٹرک پنچ ٹیسٹ کریں')}
               </h3>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Biometric Device</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Biometric Device', 'بایومیٹرک مشین')}
+                </label>
                 <select
                   value={simDeviceSerial}
                   onChange={(e) => setSimDeviceSerial(e.target.value)}
@@ -599,7 +738,9 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Employee (Biometric ID)</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Employee (Biometric ID)', 'ملازم (بایومیٹرک آئی ڈی)')}
+                </label>
                 <select
                   value={simBioId}
                   onChange={(e) => setSimBioId(e.target.value)}
@@ -607,7 +748,7 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                 >
                   {employees.map((emp) => (
                     <option key={emp.id} value={emp.biometricId}>
-                      #{emp.biometricId || 'Unmapped'} — {emp.name} ({emp.employeeId})
+                      #{emp.biometricId || '--'} — {emp.name} ({emp.employeeId})
                     </option>
                   ))}
                 </select>
@@ -615,7 +756,9 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-[#072f5e] mb-1">Punch Date & Time</label>
+              <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                {tx(lang, 'Punch Date & Time', 'پنچ کی تاریخ اور وقت')}
+              </label>
               <input
                 type="datetime-local"
                 value={simDateTime}
@@ -630,11 +773,15 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
               className="inline-flex items-center gap-2 rounded-lg bg-[#2e9e6b] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#248257] disabled:opacity-60 cursor-pointer"
             >
               <Play className="h-4 w-4" />
-              <span>{simLoading ? 'Sending Push...' : 'Simulate Live Biometric Punch'}</span>
+              <span>
+                {simLoading
+                  ? tx(lang, 'Sending Push...', 'بھیجا جا رہا ہے...')
+                  : tx(lang, 'Simulate Live Biometric Punch', 'لائیو بایومیٹرک پنچ چلائیں')}
+              </span>
             </button>
 
             {simResponse && (
-              <pre className="rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] text-[#072f5e] overflow-x-auto">
+              <pre dir="ltr" className="rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] text-[#072f5e] overflow-x-auto">
                 {simResponse}
               </pre>
             )}
@@ -645,14 +792,14 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
       {/* TAB 4: Employee Biometric ID Mapping */}
       {activeTab === 'mapping' && (
         <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-          <table className="w-full text-left text-xs">
+          <table className="w-full text-start text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-[#072f5e]">
               <tr>
-                <th className="px-4 py-3 font-semibold">Employee ID</th>
-                <th className="px-4 py-3 font-semibold">Name & Department</th>
-                <th className="px-4 py-3 font-semibold">Branch</th>
-                <th className="px-4 py-3 font-semibold">Machine Biometric / Punch ID</th>
-                <th className="px-4 py-3 font-semibold text-right">Action</th>
+                <th className="px-4 py-3 font-semibold">{tx(lang, 'Employee ID', 'ملازم آئی ڈی')}</th>
+                <th className="px-4 py-3 font-semibold">{tx(lang, 'Name & Department', 'نام اور شعبہ')}</th>
+                <th className="px-4 py-3 font-semibold">{tx(lang, 'Branch', 'برانچ')}</th>
+                <th className="px-4 py-3 font-semibold">{tx(lang, 'Machine Biometric / Punch ID', 'مشین بایومیٹرک / پنچ آئی ڈی')}</th>
+                <th className="px-4 py-3 font-semibold text-end">{tx(lang, 'Action', 'اقدامات')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -677,14 +824,14 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                         className="w-32 rounded-lg border border-slate-200 bg-[#eef4fc] px-2.5 py-1.5 font-mono text-xs text-[#072f5e]"
                       />
                     </td>
-                    <td className="px-4 py-3 text-right">
+                    <td className="px-4 py-3 text-end">
                       <button
                         type="button"
                         onClick={() => handleSaveMapping(emp.employeeId)}
                         className="inline-flex items-center gap-1 rounded-lg bg-[#0077d9] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0062b5] cursor-pointer"
                       >
                         <Link2 className="h-3.5 w-3.5" />
-                        <span>Save Mapping</span>
+                        <span>{tx(lang, 'Save Mapping', 'میپنگ محفوظ کریں')}</span>
                       </button>
                     </td>
                   </tr>
@@ -692,6 +839,111 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
               })}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* Edit Biometric Device Modal */}
+      {editingDevice && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form
+            onSubmit={handleUpdateDevice}
+            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-base font-bold text-[#072f5e]">
+                {tx(lang, `Edit Biometric Device: ${editingDevice.serialNumber}`, `بایومیٹرک مشین میں ترمیم: ${editingDevice.serialNumber}`)}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingDevice(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
+              <div className="sm:col-span-2">
+                <label className="block font-semibold mb-1">{tx(lang, 'Device Name', 'مشین کا نام')}</label>
+                <input
+                  required
+                  value={editDevForm.deviceName}
+                  onChange={(e) => setEditDevForm({ ...editDevForm, deviceName: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">{tx(lang, 'Serial Number', 'سیریل نمبر')}</label>
+                <input
+                  required
+                  value={editDevForm.serialNumber}
+                  onChange={(e) => setEditDevForm({ ...editDevForm, serialNumber: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">{tx(lang, 'Brand', 'برانڈ')}</label>
+                <select
+                  value={editDevForm.brand}
+                  onChange={(e) => setEditDevForm({ ...editDevForm, brand: e.target.value as BiometricBrand })}
+                  className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2"
+                >
+                  {BRANDS.map((b) => <option key={b} value={b}>{b}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">{tx(lang, 'Model', 'ماڈل')}</label>
+                <input
+                  value={editDevForm.model}
+                  onChange={(e) => setEditDevForm({ ...editDevForm, model: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">{tx(lang, 'Branch', 'برانچ')}</label>
+                <select
+                  value={editDevForm.branch}
+                  onChange={(e) => setEditDevForm({ ...editDevForm, branch: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2"
+                >
+                  {tenant.branches.map((b) => <option key={b} value={b}>{b}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">{tx(lang, 'Location', 'جگہ')}</label>
+                <input
+                  value={editDevForm.location}
+                  onChange={(e) => setEditDevForm({ ...editDevForm, location: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">{tx(lang, 'Status', 'کیفیت')}</label>
+                <select
+                  value={editDevForm.status}
+                  onChange={(e) => setEditDevForm({ ...editDevForm, status: e.target.value as BiometricDevice['status'] })}
+                  className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2"
+                >
+                  <option value="Online">{translateStatus('Online', lang)}</option>
+                  <option value="Offline">{translateStatus('Offline', lang)}</option>
+                </select>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingDevice(null)}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 cursor-pointer"
+              >
+                {tx(lang, 'Cancel', 'منسوخ کریں')}
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-[#0077d9] px-5 py-2 text-xs font-semibold text-white cursor-pointer"
+              >
+                {tx(lang, 'Update Device', 'مشین اپ ڈیٹ کریں')}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

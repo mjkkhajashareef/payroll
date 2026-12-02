@@ -94,3 +94,52 @@ export const PLAN_DESCRIPTIONS: Record<SaaSPlan, { audience: string; priceLabel:
     ],
   },
 };
+
+export const PLAN_DESCRIPTIONS_UR: Record<SaaSPlan, { audience: string; priceLabel: string; features: string[] }> = {
+  Basic: {
+    audience: 'چھوٹے اسکولوں، مدارس اور واحد برانچ ٹیموں کے لیے',
+    priceLabel: '₹2,499 / ماہانہ',
+    features: [
+      'ملازمین کی ڈائریکٹری اور مکمل پروفائلز',
+      'دستی اور روزانہ حاضری رجسٹر',
+      'شفٹ مینجمنٹ اور اوقات کار',
+      'بنیادی تنخواہ شیٹ اور A4 پرنٹ ایبل پے سلپ',
+    ],
+  },
+  Standard: {
+    audience: 'بڑھتے ہوئے تعلیمی اداروں اور اکیڈمیوں کے لیے',
+    priceLabel: '₹4,999 / ماہانہ',
+    features: [
+      'بیسک پلان کی تمام سہولیات شامل',
+      'رخصت مینجمنٹ اور منظوری کا نظام',
+      'آڈٹ ٹریل کے ساتھ حاضری کی تصحیح',
+      'تاخیر جرمانہ اور اوور ٹائم کے قواعد',
+      'تعلیم پرو 17-کالم سی ایس وی درآمد و برآمد',
+    ],
+  },
+  Advance: {
+    audience: 'بایومیٹرک کیمپسز اور جدید دفاتر کے لیے',
+    priceLabel: '₹8,999 / ماہانہ',
+    features: [
+      'اسٹینڈرڈ پلان کی تمام سہولیات شامل',
+      'یونیورسل بایومیٹرک انٹیگریشن (eSSL, ZKTeco, Matrix, BioMax, Hikvision)',
+      'USB/CSV/DAT لاگ امپورٹر اور لائیو کلاؤڈ پش ویب ہک',
+      'بھارتی قانونی پے رول (PF 12%, ESIC 0.75%, PT, TDS)',
+    ],
+  },
+  Premium: {
+    audience: 'ملٹی برانچ اور انٹرپرائز اداروں کے لیے',
+    priceLabel: '₹14,999 / ماہانہ',
+    features: [
+      'ایڈوانس پلان کی تمام سہولیات شامل',
+      'جی پی ایس جیو فینس موبائل چیک ان/آؤٹ اور وقفہ ٹائمر',
+      'روزانہ کارکردگی رپورٹس',
+      'ایک کلک واٹس ایپ پے سلپ اور حاضری الرٹس',
+      'ملٹی برانچ سپورٹ اور مکمل سیکیورٹی آڈٹ لاگ',
+    ],
+  },
+};
+
+export function getPlanDescription(plan: SaaSPlan, lang: 'en' | 'ur') {
+  return lang === 'ur' ? PLAN_DESCRIPTIONS_UR[plan] : PLAN_DESCRIPTIONS[plan];
+}

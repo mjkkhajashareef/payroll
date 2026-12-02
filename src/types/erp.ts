@@ -12,11 +12,43 @@ export interface AuthUser {
   displayName: string;
   role: UserRole;
   portal: PortalType;
+  tenantId?: string;
   employeeId?: string;
   department?: string;
   designation?: string;
   branch?: string;
   mustChangePassword?: boolean;
+}
+
+export type LicenseStatus = 'Active' | 'Expiring Soon' | 'On Hold' | 'Suspended';
+
+export interface LeavePolicy {
+  casualLeavesPerYear: number;
+  sickLeavesPerYear: number;
+  earnedLeavesPerYear: number;
+  carryForwardAllowed: boolean;
+  maxConsecutiveDays: number;
+  noticeDaysRequired: number;
+  policyNotes: string;
+}
+
+export interface OrganizationSummary {
+  id: string;
+  institutionName: string;
+  subdomain: string;
+  brand: BrandKey;
+  saasPlan: SaaSPlan;
+  licenseExpiry: string;
+  licenseStatus: LicenseStatus;
+  branches: string[];
+  institutionAddress?: string;
+  institutionPhone?: string;
+  institutionEmail?: string;
+  nazimUsername?: string;
+  nazimDisplayName?: string;
+  nazimIssuedPassword?: string;
+  employeeCount?: number;
+  deviceCount?: number;
 }
 
 export interface TenantConfig {
@@ -29,7 +61,7 @@ export interface TenantConfig {
   institutionEmail: string;
   saasPlan: SaaSPlan;
   licenseExpiry: string;
-  licenseStatus: 'Active' | 'Expiring Soon' | 'Suspended';
+  licenseStatus: LicenseStatus;
   branches: string[];
   geofence: {
     enabled: boolean;
@@ -54,6 +86,7 @@ export interface TenantConfig {
     overtimeRateMultiplier: number;
     workingDaysPerMonth: number;
   };
+  leavePolicy?: LeavePolicy;
   whatsappEnabled: boolean;
 }
 

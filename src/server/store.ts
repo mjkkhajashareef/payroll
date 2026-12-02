@@ -6,6 +6,7 @@ import type {
   AttendanceRecord,
   BiometricDevice,
   Employee,
+  LeavePolicy,
   LeaveRequest,
   PayrollLineItem,
   PayrollRun,
@@ -20,10 +21,12 @@ import { hashSecret } from './security';
 
 export interface UserCredentialRecord {
   id: string;
+  tenantId?: string;
   username: string;
   displayName: string;
   role: Exclude<UserRole, 'employee'>;
   passwordHash: string;
+  issuedPassword?: string;
   branch: string;
   active: boolean;
   lastLoginAt?: string;
@@ -31,20 +34,81 @@ export interface UserCredentialRecord {
 
 export interface ErpDatabase {
   tenant: TenantConfig;
+  tenants: TenantConfig[];
   users: UserCredentialRecord[];
-  shifts: Shift[];
-  employees: Employee[];
-  devices: BiometricDevice[];
-  attendance: AttendanceRecord[];
-  corrections: AttendanceCorrection[];
-  leaves: LeaveRequest[];
-  workReports: WorkReport[];
-  payrollRuns: PayrollRun[];
-  auditLogs: SecurityAuditLog[];
+  shifts: Array<Shift & { tenantId?: string }>;
+  employees: Array<Employee & { tenantId?: string }>;
+  devices: Array<BiometricDevice & { tenantId?: string }>;
+  attendance: Array<AttendanceRecord & { tenantId?: string }>;
+  corrections: Array<AttendanceCorrection & { tenantId?: string }>;
+  leaves: Array<LeaveRequest & { tenantId?: string }>;
+  workReports: Array<WorkReport & { tenantId?: string }>;
+  payrollRuns: Array<PayrollRun & { tenantId?: string }>;
+  auditLogs: Array<SecurityAuditLog & { tenantId?: string }>;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'erp-db.json');
+
+export function defaultLeavePolicy(overrides: Partial<LeavePolicy> = {}): LeavePolicy {
+  return {
+    casualLeavesPerYear: overrides.casualLeavesPerYear ?? 10,
+    sickLeavesPerYear: overrides.sickLeavesPerYear ?? 8,
+    earnedLeavesPerYear: overrides.earnedLeavesPerYear ?? 12,
+    carryForwardAllowed: overrides.carryForwardAllowed ?? true,
+    maxConsecutiveDays: overrides.maxConsecutiveDays ?? 5,
+    noticeDaysRequired: overrides.noticeDaysRequired ?? 2,
+    policyNotes:
+      overrides.policyNotes ??
+      'Casual & Earned leaves require prior approval from Principal / Nazim. Sick leave beyond 2 consecutive days requires a medical certificate.',
+  };
+}
+
+export function createDefaultTenant(overrides: Partial<TenantConfig> = {}): TenantConfig {
+  return {
+    id: overrides.id || 'tenant-1',
+    subdomain: overrides.subdomain || 'payroll.technoevident.tech',
+    brand: overrides.brand || 'TaleemPro',
+    institutionName: overrides.institutionName || 'Techno Evident',
+    institutionAddress:
+      overrides.institutionAddress ??
+      '14-2-418, Mehdipatnam Educational Corridor, Hyderabad, Telangana 500028',
+    institutionPhone: overrides.institutionPhone ?? '+91 40 2354 8810',
+    institutionEmail: overrides.institutionEmail ?? 'payroll@technoevident.tech',
+    saasPlan: overrides.saasPlan || 'Premium',
+    licenseExpiry: overrides.licenseExpiry || '2027-03-31',
+    licenseStatus: overrides.licenseStatus || 'Active',
+    branches:
+      overrides.branches && overrides.branches.length > 0
+        ? overrides.branches
+        : ['Main Campus', 'North Wing', 'City Center'],
+    geofence: overrides.geofence || {
+      enabled: true,
+      latitude: 17.385044,
+      longitude: 78.486671,
+      radiusMeters: 250,
+      label: 'Main Campus Academic Boundary',
+    },
+    payrollRules: overrides.payrollRules || {
+      pfEnabled: true,
+      pfEmployeePercent: 12,
+      pfEmployerPercent: 12,
+      esicEnabled: true,
+      esicPercent: 0.75,
+      esicWageCeiling: 21000,
+      professionalTaxEnabled: true,
+      professionalTaxAmount: 200,
+      tdsEnabled: true,
+      tdsPercent: 5,
+      lateGraceMinutes: 10,
+      lateFinePerMinute: 4,
+      overtimeRateMultiplier: 1.5,
+      workingDaysPerMonth: 26,
+    },
+    leavePolicy: defaultLeavePolicy(overrides.leavePolicy),
+    whatsappEnabled: overrides.whatsappEnabled ?? true,
+  };
+}
 
 function createSeedDatabase(): ErpDatabase {
   const today = new Date();
@@ -59,9 +123,12 @@ function createSeedDatabase(): ErpDatabase {
   const d3 = `${currentMonth}-04`;
   const todayStr = `${yyyy}-${mm}-${String(today.getDate()).padStart(2, '0')}`;
 
+  const tenant = createDefaultTenant();
+
   const users: UserCredentialRecord[] = [
     {
       id: 'usr-supreme',
+      tenantId: 'tenant-1',
       username: 'supreme',
       displayName: 'Techno Evident Supreme Admin',
       role: 'vendor',
@@ -71,15 +138,18 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'usr-nazim',
+      tenantId: 'tenant-1',
       username: 'nazim',
       displayName: 'Maulana Rashid Ahmed (Nazim)',
       role: 'super_admin',
       passwordHash: hashSecret('Nazim@2026').hash,
+      issuedPassword: 'Nazim@2026',
       branch: 'Main Campus',
       active: true,
     },
     {
       id: 'usr-payroll',
+      tenantId: 'tenant-1',
       username: 'payroll_admin',
       displayName: 'Farhana Begum (Payroll Admin)',
       role: 'admin',
@@ -89,6 +159,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'usr-hr',
+      tenantId: 'tenant-1',
       username: 'hr_manager',
       displayName: 'Tariq Mahmood (HR Manager)',
       role: 'manager',
@@ -98,9 +169,10 @@ function createSeedDatabase(): ErpDatabase {
     },
   ];
 
-  const shifts: Shift[] = [
+  const shifts: Array<Shift & { tenantId?: string }> = [
     {
       id: 'shift-morning',
+      tenantId: 'tenant-1',
       name: 'Morning Academic Shift',
       code: 'MRN-01',
       startTime: '08:30',
@@ -113,6 +185,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'shift-admin',
+      tenantId: 'tenant-1',
       name: 'General Administrative Shift',
       code: 'ADM-01',
       startTime: '09:30',
@@ -125,6 +198,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'shift-evening',
+      tenantId: 'tenant-1',
       name: 'Evening Coaching & Hifz Shift',
       code: 'EVE-02',
       startTime: '14:00',
@@ -137,15 +211,16 @@ function createSeedDatabase(): ErpDatabase {
     },
   ];
 
-  const employees: Employee[] = [
+  const employees: Array<Employee & { tenantId?: string }> = [
     {
       id: 'emp-1',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1001',
       name: 'Dr. Tariq Mahmood',
       guardianName: 'Haji Abdul Mahmood',
       gender: 'Male',
       phone: '9849010001',
-      email: 'tariq.mahmood@taleempro.com',
+      email: 'tariq.mahmood@technoevident.tech',
       department: 'Administration',
       designation: 'Principal & Academic Dean',
       branch: 'Main Campus',
@@ -164,12 +239,13 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'emp-2',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1002',
       name: 'Prof. Ayesha Siddiqua',
       guardianName: 'Syed Kareemuddin',
       gender: 'Female',
       phone: '9849010002',
-      email: 'ayesha.siddiqua@taleempro.com',
+      email: 'ayesha.siddiqua@technoevident.tech',
       department: 'Computer Science',
       designation: 'Senior Lecturer',
       branch: 'Main Campus',
@@ -188,12 +264,13 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'emp-3',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1003',
       name: 'Mufti Salman Qasmi',
       guardianName: 'Maulana Yusuf Qasmi',
       gender: 'Male',
       phone: '9849010003',
-      email: 'salman.qasmi@taleempro.com',
+      email: 'salman.qasmi@technoevident.tech',
       department: 'Islamic Studies',
       designation: 'Head of Theology',
       branch: 'Main Campus',
@@ -212,12 +289,13 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'emp-4',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1004',
       name: 'Zaid Bin Harith',
       guardianName: 'Harith Al-Ansari',
       gender: 'Male',
       phone: '9849010004',
-      email: 'zaid.harith@taleempro.com',
+      email: 'zaid.harith@technoevident.tech',
       department: 'IT & Operations',
       designation: 'Systems & Biometric Coordinator',
       branch: 'North Wing',
@@ -236,12 +314,13 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'emp-5',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1005',
       name: 'Farhana Begum',
       guardianName: 'Mohammed Ismail',
       gender: 'Female',
       phone: '9849010005',
-      email: 'farhana.begum@taleempro.com',
+      email: 'farhana.begum@technoevident.tech',
       department: 'Accounts',
       designation: 'Senior Accounts Officer',
       branch: 'Main Campus',
@@ -260,12 +339,13 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'emp-6',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1006',
       name: 'Imran Khan Pathan',
       guardianName: 'Sher Khan Pathan',
       gender: 'Male',
       phone: '9849010006',
-      email: 'imran.pathan@taleempro.com',
+      email: 'imran.pathan@technoevident.tech',
       department: 'Science',
       designation: 'Physics Lab Instructor',
       branch: 'North Wing',
@@ -284,12 +364,13 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'emp-7',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1007',
       name: 'Nusrat Jahan',
       guardianName: 'Abdul Qadir',
       gender: 'Female',
       phone: '9849010007',
-      email: 'nusrat.jahan@taleempro.com',
+      email: 'nusrat.jahan@technoevident.tech',
       department: 'Mathematics',
       designation: 'Assistant Teacher',
       branch: 'City Center',
@@ -308,12 +389,13 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'emp-8',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1008',
       name: 'Abdul Rahman Ansari',
       guardianName: 'Hafiz Ibrahim Ansari',
       gender: 'Male',
       phone: '9849010008',
-      email: 'abdul.ansari@taleempro.com',
+      email: 'abdul.ansari@technoevident.tech',
       department: 'Administration',
       designation: 'Front Desk & Dispatch Clerk',
       branch: 'City Center',
@@ -332,9 +414,10 @@ function createSeedDatabase(): ErpDatabase {
     },
   ];
 
-  const devices: BiometricDevice[] = [
+  const devices: Array<BiometricDevice & { tenantId?: string }> = [
     {
       id: 'dev-1',
+      tenantId: 'tenant-1',
       deviceName: 'Main Gate Attendance Terminal',
       serialNumber: 'ESSL-X990-2601',
       brand: 'eSSL',
@@ -348,6 +431,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'dev-2',
+      tenantId: 'tenant-1',
       deviceName: 'North Wing Faculty Desk',
       serialNumber: 'ZKT-K40P-8812',
       brand: 'ZKTeco',
@@ -361,6 +445,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'dev-3',
+      tenantId: 'tenant-1',
       deviceName: 'City Center Face Terminal',
       serialNumber: 'HIK-341AM-409',
       brand: 'Hikvision',
@@ -374,9 +459,10 @@ function createSeedDatabase(): ErpDatabase {
     },
   ];
 
-  const attendance: AttendanceRecord[] = [
+  const attendance: Array<AttendanceRecord & { tenantId?: string }> = [
     {
       id: 'att-1',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1001',
       employeeName: 'Dr. Tariq Mahmood',
       biometricId: '101',
@@ -396,6 +482,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'att-2',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1002',
       employeeName: 'Prof. Ayesha Siddiqua',
       biometricId: '102',
@@ -415,6 +502,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'att-3',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1003',
       employeeName: 'Mufti Salman Qasmi',
       biometricId: '103',
@@ -434,6 +522,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'att-4',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1004',
       employeeName: 'Zaid Bin Harith',
       biometricId: '104',
@@ -453,6 +542,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'att-5',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1005',
       employeeName: 'Farhana Begum',
       biometricId: '105',
@@ -472,6 +562,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'att-6',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1006',
       employeeName: 'Imran Khan Pathan',
       biometricId: '106',
@@ -491,6 +582,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'att-7',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1001',
       employeeName: 'Dr. Tariq Mahmood',
       biometricId: '101',
@@ -509,6 +601,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'att-8',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1002',
       employeeName: 'Prof. Ayesha Siddiqua',
       biometricId: '102',
@@ -527,9 +620,10 @@ function createSeedDatabase(): ErpDatabase {
     },
   ];
 
-  const leaves: LeaveRequest[] = [
+  const leaves: Array<LeaveRequest & { tenantId?: string }> = [
     {
       id: 'lv-1',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1007',
       employeeName: 'Nusrat Jahan',
       department: 'Mathematics',
@@ -543,6 +637,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'lv-2',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1008',
       employeeName: 'Abdul Rahman Ansari',
       department: 'Administration',
@@ -558,9 +653,10 @@ function createSeedDatabase(): ErpDatabase {
     },
   ];
 
-  const workReports: WorkReport[] = [
+  const workReports: Array<WorkReport & { tenantId?: string }> = [
     {
       id: 'wr-1',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1002',
       employeeName: 'Prof. Ayesha Siddiqua',
       department: 'Computer Science',
@@ -572,6 +668,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'wr-2',
+      tenantId: 'tenant-1',
       employeeId: 'EMP-1004',
       employeeName: 'Zaid Bin Harith',
       department: 'IT & Operations',
@@ -583,60 +680,27 @@ function createSeedDatabase(): ErpDatabase {
     },
   ];
 
-  const tenant: TenantConfig = {
-    id: 'tenant-1',
-    subdomain: 'payroll.taleempro.com',
-    brand: 'TaleemPro',
-    institutionName: 'Al-Noor International Academy & Trust',
-    institutionAddress: '14-2-418, Mehdipatnam Educational Corridor, Hyderabad, Telangana 500028',
-    institutionPhone: '+91 40 2354 8810',
-    institutionEmail: 'payroll@taleempro.com',
-    saasPlan: 'Premium',
-    licenseExpiry: '2027-03-31',
-    licenseStatus: 'Active',
-    branches: ['Main Campus', 'North Wing', 'City Center'],
-    geofence: {
-      enabled: true,
-      latitude: 17.385044,
-      longitude: 78.486671,
-      radiusMeters: 250,
-      label: 'Main Campus Academic Boundary',
-    },
-    payrollRules: {
-      pfEnabled: true,
-      pfEmployeePercent: 12,
-      pfEmployerPercent: 12,
-      esicEnabled: true,
-      esicPercent: 0.75,
-      esicWageCeiling: 21000,
-      professionalTaxEnabled: true,
-      professionalTaxAmount: 200,
-      tdsEnabled: true,
-      tdsPercent: 5,
-      lateGraceMinutes: 10,
-      lateFinePerMinute: 4,
-      overtimeRateMultiplier: 1.5,
-      workingDaysPerMonth: 26,
-    },
-    whatsappEnabled: true,
+  const prevRun = {
+    ...buildPayrollRunObject(prevMonth, '2026-2027', employees, attendance, leaves, tenant, 'nazim', 'Approved'),
+    tenantId: 'tenant-1',
   };
 
-  const prevRun = buildPayrollRunObject(prevMonth, '2026-2027', employees, attendance, leaves, tenant, 'nazim', 'Approved');
-
-  const auditLogs: SecurityAuditLog[] = [
+  const auditLogs: Array<SecurityAuditLog & { tenantId?: string }> = [
     {
       id: 'aud-1',
+      tenantId: 'tenant-1',
       timestamp: `${todayStr}T08:30:12.000Z`,
       actor: 'supreme',
       role: 'vendor',
       action: 'LICENSE_PLAN_VERIFIED',
       module: 'Supreme Vendor',
       ipAddress: '103.21.58.14',
-      details: 'Active SaaS Plan verified: Premium for subdomain payroll.taleempro.com',
+      details: 'Active SaaS Plan verified: Premium for subdomain payroll.technoevident.tech',
       severity: 'Info',
     },
     {
       id: 'aud-2',
+      tenantId: 'tenant-1',
       timestamp: `${todayStr}T08:42:05.000Z`,
       actor: 'ESSL-X990-2601',
       role: 'biometric_device',
@@ -648,6 +712,7 @@ function createSeedDatabase(): ErpDatabase {
     },
     {
       id: 'aud-3',
+      tenantId: 'tenant-1',
       timestamp: `${d1}T14:05:19.000Z`,
       actor: 'nazim',
       role: 'super_admin',
@@ -661,6 +726,7 @@ function createSeedDatabase(): ErpDatabase {
 
   return {
     tenant,
+    tenants: [tenant],
     users,
     shifts,
     employees,
@@ -684,7 +750,7 @@ export function buildPayrollRunObject(
   generatedBy: string,
   status: 'Draft' | 'Reviewed' | 'Approved' = 'Draft',
   existingItems?: PayrollLineItem[]
-): PayrollRun {
+): PayrollRun & { tenantId: string } {
   const caps = getPlanCapabilities(tenant.saasPlan);
   const rules = tenant.payrollRules;
   const workingDays = Math.max(1, rules.workingDaysPerMonth);
@@ -705,7 +771,6 @@ export function buildPayrollRunObject(
         )
         .reduce((acc, l) => acc + l.days, 0);
 
-      // For realistic demonstration when month has partial logs, derive present days smoothly
       const recordedPresent = monthAtt.filter(
         (a) => a.status === 'Present' || a.status === 'Late'
       ).length;
@@ -734,7 +799,6 @@ export function buildPayrollRunObject(
         : 0;
       const advanceLoanDeduction = existing?.advanceLoanDeduction ?? 0;
 
-      // Indian Statutory Deductions (Advance & Premium plans only)
       const pfDeduction =
         caps.indianStatutoryPayroll && rules.pfEnabled
           ? Math.round(Math.min(earnedBasic, 15000) * (rules.pfEmployeePercent / 100))
@@ -801,7 +865,8 @@ export function buildPayrollRunObject(
   const totalNetPayable = items.reduce((s, i) => s + i.netPayable, 0);
 
   return {
-    id: `pay-${month}`,
+    id: tenant.id === 'tenant-1' ? `pay-${month}` : `pay-${tenant.id}-${month}`,
+    tenantId: tenant.id,
     month,
     academicYear,
     status,
@@ -816,6 +881,46 @@ export function buildPayrollRunObject(
   };
 }
 
+function normalizeDb(db: ErpDatabase): ErpDatabase {
+  if (!Array.isArray(db.tenants) || db.tenants.length === 0) {
+    db.tenants = [db.tenant || createDefaultTenant()];
+  }
+  if (!db.tenant) {
+    db.tenant = db.tenants[0];
+  }
+  for (const t of db.tenants) {
+    if (!t.leavePolicy) t.leavePolicy = defaultLeavePolicy();
+    if (t.id === 'tenant-1' && t.institutionName === 'Al-Noor International Academy & Trust') {
+      t.institutionName = 'Techno Evident';
+      if (t.subdomain === 'payroll.taleempro.com') {
+        t.subdomain = 'payroll.technoevident.tech';
+      }
+      if (t.institutionEmail === 'payroll@taleempro.com') {
+        t.institutionEmail = 'payroll@technoevident.tech';
+      }
+    }
+  }
+  if (!db.tenant.leavePolicy) db.tenant.leavePolicy = defaultLeavePolicy();
+  if (db.tenant.id === 'tenant-1' && db.tenant.institutionName === 'Al-Noor International Academy & Trust') {
+    db.tenant.institutionName = 'Techno Evident';
+    if (db.tenant.subdomain === 'payroll.taleempro.com') db.tenant.subdomain = 'payroll.technoevident.tech';
+    if (db.tenant.institutionEmail === 'payroll@taleempro.com') db.tenant.institutionEmail = 'payroll@technoevident.tech';
+  }
+
+  for (const u of db.users) if (!u.tenantId) u.tenantId = 'tenant-1';
+  for (const s of db.shifts) if (!s.tenantId) s.tenantId = 'tenant-1';
+  for (const e of db.employees) if (!e.tenantId) e.tenantId = 'tenant-1';
+  for (const d of db.devices) if (!d.tenantId) d.tenantId = 'tenant-1';
+  for (const a of db.attendance) if (!a.tenantId) a.tenantId = 'tenant-1';
+  for (const c of db.corrections) if (!c.tenantId) c.tenantId = 'tenant-1';
+  for (const l of db.leaves) if (!l.tenantId) l.tenantId = 'tenant-1';
+  for (const w of db.workReports) if (!w.tenantId) w.tenantId = 'tenant-1';
+  for (const p of db.payrollRuns) if (!p.tenantId) p.tenantId = 'tenant-1';
+  for (const lg of db.auditLogs) if (!lg.tenantId) lg.tenantId = 'tenant-1';
+
+  return db;
+}
+
 let cachedDb: ErpDatabase | null = null;
 
 export function getDb(): ErpDatabase {
@@ -826,7 +931,7 @@ export function getDb(): ErpDatabase {
   if (fs.existsSync(DB_FILE)) {
     try {
       const raw = fs.readFileSync(DB_FILE, 'utf-8');
-      cachedDb = JSON.parse(raw) as ErpDatabase;
+      cachedDb = normalizeDb(JSON.parse(raw) as ErpDatabase);
       return cachedDb;
     } catch {
       // Fallback to fresh seed if corrupted
@@ -845,6 +950,14 @@ export function saveDb(db: ErpDatabase): void {
   fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf-8');
 }
 
+export function getTenantById(db: ErpDatabase, tenantId?: string): TenantConfig {
+  if (tenantId) {
+    const found = db.tenants.find((t) => t.id === tenantId);
+    if (found) return found;
+  }
+  return db.tenants[0] || db.tenant;
+}
+
 export function appendAuditLog(
   db: ErpDatabase,
   actor: string,
@@ -853,10 +966,12 @@ export function appendAuditLog(
   module: string,
   ipAddress: string,
   details: string,
-  severity: 'Info' | 'Warning' | 'Critical' = 'Info'
+  severity: 'Info' | 'Warning' | 'Critical' = 'Info',
+  tenantId = 'tenant-1'
 ): void {
-  const entry: SecurityAuditLog = {
+  const entry: SecurityAuditLog & { tenantId?: string } = {
     id: `aud-${crypto.randomUUID().slice(0, 8)}`,
+    tenantId,
     timestamp: new Date().toISOString(),
     actor,
     role,

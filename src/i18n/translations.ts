@@ -264,3 +264,94 @@ export const TRANSLATIONS: Record<Language, TranslationDictionary> = {
     footerLine2: 'Designed by Mufti Khaja Shareef Naqshbandi (COO, Techno Evident Pvt. Ltd.)',
   },
 };
+
+export function tx(lang: Language, en: string, ur: string): string {
+  return lang === 'ur' ? ur : en;
+}
+
+export function translatePlan(plan: string, lang: Language): string {
+  if (lang !== 'ur') return plan;
+  const map: Record<string, string> = {
+    Basic: 'بیسک',
+    Standard: 'اسٹینڈرڈ',
+    Advance: 'ایڈوانس',
+    Premium: 'پریمیم',
+  };
+  return map[plan] || plan;
+}
+
+export function translateStatus(status: string, lang: Language): string {
+  if (lang !== 'ur') return status;
+  const map: Record<string, string> = {
+    Present: 'حاضر',
+    Late: 'تاخیر',
+    'Half Day': 'نصف دن',
+    Absent: 'غیر حاضر',
+    'On Leave': 'رخصت پر',
+    Active: 'فعال',
+    Inactive: 'غیر فعال',
+    'On Hold': 'ہولڈ پر',
+    'Expiring Soon': 'جلد ختم ہونے والا',
+    Suspended: 'معطل',
+    Expired: 'میعاد ختم',
+    Online: 'آن لائن',
+    Offline: 'آف لائن',
+    Pending: 'زیر التواء',
+    Approved: 'منظور شدہ',
+    Rejected: 'مسترد',
+    Draft: 'ڈرافٹ',
+    Reviewed: 'جائزہ شدہ',
+  };
+  return map[status] || status;
+}
+
+export function translateLeaveType(leaveType: string, lang: Language): string {
+  if (lang !== 'ur') return leaveType;
+  const map: Record<string, string> = {
+    Casual: 'اتفاقیہ رخصت',
+    Sick: 'طبی رخصت',
+    Medical: 'طبی رخصت',
+    Earned: 'کمائی گئی رخصت',
+    Unpaid: 'بلا معاوضہ رخصت',
+  };
+  return map[leaveType] || leaveType;
+}
+
+export function translateRole(role: string, lang: Language): string {
+  if (lang !== 'ur') return role;
+  const map: Record<string, string> = {
+    vendor: 'سپریم ایڈمن',
+    super_admin: 'سپر ایڈمن (ناظم)',
+    admin: 'پے رول ایڈمن',
+    manager: 'ایچ آر مینیجر',
+    employee: 'ملازم / استاد',
+  };
+  return map[role] || role;
+}
+
+export function translateSource(source: string, lang: Language): string {
+  if (lang !== 'ur') return source;
+  const map: Record<string, string> = {
+    'Biometric Cloud': 'بایومیٹرک کلاؤڈ',
+    'Biometric USB': 'بایومیٹرک یو ایس بی',
+    'GPS Mobile': 'جی پی ایس موبائل',
+    Manual: 'دستی اندراج',
+  };
+  return map[source] || source;
+}
+
+export function translateSeverity(severity: string, lang: Language): string {
+  if (lang !== 'ur') return severity;
+  const map: Record<string, string> = {
+    Info: 'معلومات',
+    Warning: 'انتباہ',
+    Critical: 'اہم الرٹ',
+  };
+  return map[severity] || severity;
+}
+
+export function translateGender(gender: string, lang: Language): string {
+  if (lang !== 'ur') return gender;
+  return gender === 'Female' ? 'خاتون' : 'مرد';
+}
+

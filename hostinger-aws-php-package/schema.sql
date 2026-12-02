@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS `tenants` (
   `institution_email` VARCHAR(120),
   `saas_plan` ENUM('Basic', 'Standard', 'Advance', 'Premium') NOT NULL DEFAULT 'Premium',
   `license_expiry` DATE NOT NULL,
-  `license_status` ENUM('Active', 'Expiring Soon', 'Suspended') NOT NULL DEFAULT 'Active',
+  `license_status` ENUM('Active', 'Expiring Soon', 'On Hold', 'Suspended') NOT NULL DEFAULT 'Active',
   `branches_json` TEXT,
   `geofence_enabled` TINYINT(1) NOT NULL DEFAULT 1,
   `geofence_lat` DECIMAL(10,6) NOT NULL DEFAULT 17.385044,
@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS `shifts` (
 CREATE TABLE IF NOT EXISTS `employees` (
   `id` VARCHAR(36) PRIMARY KEY,
   `tenant_id` VARCHAR(36) NOT NULL,
-  `employee_id` VARCHAR(40) NOT NULL UNIQUE,
+  `employee_id` VARCHAR(40) NOT NULL,
   `name` VARCHAR(150) NOT NULL,
   `guardian_name` VARCHAR(150),
   `gender` ENUM('Male', 'Female', 'Other') NOT NULL DEFAULT 'Male',
@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS `employees` (
   `portal_pin_hash` VARCHAR(255) NULL,
   `status` ENUM('Active', 'Inactive') NOT NULL DEFAULT 'Active',
   `joined_date` DATE NOT NULL,
+  UNIQUE KEY `uq_tenant_emp` (`tenant_id`, `employee_id`),
   INDEX `idx_bio_id` (`biometric_id`),
   FOREIGN KEY (`tenant_id`) REFERENCES `tenants`(`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB;
@@ -100,7 +101,7 @@ CREATE TABLE IF NOT EXISTS `biometric_devices` (
   `id` VARCHAR(36) PRIMARY KEY,
   `tenant_id` VARCHAR(36) NOT NULL,
   `device_name` VARCHAR(150) NOT NULL,
-  `serial_number` VARCHAR(80) NOT NULL UNIQUE,
+  `serial_number` VARCHAR(80) NOT NULL,
   `brand` ENUM('eSSL', 'ZKTeco', 'Matrix', 'Realtime', 'BioMax', 'Hikvision', 'Generic') NOT NULL,
   `model` VARCHAR(80),
   `branch` VARCHAR(100) NOT NULL,
@@ -109,6 +110,7 @@ CREATE TABLE IF NOT EXISTS `biometric_devices` (
   `last_sync_at` DATETIME NULL,
   `status` ENUM('Online', 'Offline') NOT NULL DEFAULT 'Online',
   `total_punches_synced` INT NOT NULL DEFAULT 0,
+  UNIQUE KEY `uq_tenant_serial` (`tenant_id`, `serial_number`),
   FOREIGN KEY (`tenant_id`) REFERENCES `tenants`(`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
@@ -131,7 +133,7 @@ CREATE TABLE IF NOT EXISTS `attendance_logs` (
   `gps_lat` DECIMAL(10,6) NULL,
   `gps_lng` DECIMAL(10,6) NULL,
   `raw_punches_json` TEXT NULL,
-  UNIQUE KEY `uq_emp_date` (`employee_id`, `attendance_date`),
+  UNIQUE KEY `uq_emp_date` (`tenant_id`, `employee_id`, `attendance_date`),
   FOREIGN KEY (`tenant_id`) REFERENCES `tenants`(`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
@@ -177,7 +179,7 @@ CREATE TABLE IF NOT EXISTS `work_reports` (
 CREATE TABLE IF NOT EXISTS `payroll_runs` (
   `id` VARCHAR(36) PRIMARY KEY,
   `tenant_id` VARCHAR(36) NOT NULL,
-  `month` CHAR(7) NOT NULL UNIQUE,
+  `month` CHAR(7) NOT NULL,
   `academic_year` VARCHAR(20) NOT NULL,
   `status` ENUM('Draft', 'Reviewed', 'Approved') NOT NULL DEFAULT 'Draft',
   `generated_by` VARCHAR(80) NOT NULL,
@@ -187,7 +189,8 @@ CREATE TABLE IF NOT EXISTS `payroll_runs` (
   `total_gross` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `total_deductions` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `total_net_payable` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
-  `generated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  `generated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY `uq_tenant_month` (`tenant_id`, `month`)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS `payroll_items` (
@@ -246,7 +249,7 @@ VALUES (
   'tenant-1',
   'payroll.technoevident.tech',
   'TaleemPro',
-  'Al-Noor International Academy & Trust',
+  'Techno Evident',
   '14-2-418, Mehdipatnam Educational Corridor, Hyderabad, Telangana 500028',
   '+91 40 2354 8810',
   'payroll@technoevident.tech',
@@ -261,6 +264,7 @@ INSERT IGNORE INTO `users` (`id`, `tenant_id`, `username`, `display_name`, `role
 ('usr-nazim', 'tenant-1', 'nazim', 'Maulana Rashid Ahmed (Nazim)', 'super_admin', '926243d36cd46bd562925bdd2c541a8724d4f3bd25f9b77e855201582cd5fed7', 'Main Campus'),
 ('usr-payroll', 'tenant-1', 'payroll_admin', 'Farhana Begum (Payroll Admin)', 'admin', 'a36aef5a11c4073fbe60314fc9df530a9d5f986533594d1f5190742ff9e0e408', 'Main Campus'),
 ('usr-hr', 'tenant-1', 'hr_manager', 'Tariq Mahmood (HR Manager)', 'manager', 'f3cdf766bd8256fded84ed1590ab9bbc192ee1e930bd86b450905dfa09d31105', 'North Wing');
+
 
 -- Default Shifts
 INSERT IGNORE INTO `shifts` (`id`, `tenant_id`, `name`, `code`, `start_time`, `end_time`, `grace_minutes`, `break_minutes`, `half_day_hours`, `full_day_hours`, `branch`) VALUES

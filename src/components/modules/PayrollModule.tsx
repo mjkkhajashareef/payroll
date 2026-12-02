@@ -6,13 +6,16 @@ import {
   FileSpreadsheet,
   MessageCircle,
   Printer,
+  RotateCcw,
   ShieldCheck,
 } from 'lucide-react';
+import { translateStatus, tx, type Language } from '../../i18n/translations';
 import type {
   Employee,
   PayrollLineItem,
   PayrollRun,
   TenantConfig,
+  UserRole,
 } from '../../types/erp';
 import type { PlanCapabilities } from '../../utils/planMatrix';
 import { apiRequest } from '../../utils/api';
@@ -24,6 +27,8 @@ interface PayrollModuleProps {
   capabilities: PlanCapabilities;
   employees: Employee[];
   payrollRuns: PayrollRun[];
+  lang: Language;
+  userRole?: UserRole;
   onRefresh: () => Promise<void>;
 }
 
@@ -32,6 +37,8 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
   capabilities,
   employees,
   payrollRuns,
+  lang,
+  userRole,
   onRefresh,
 }) => {
   const defaultMonth = useMemo(() => {
@@ -53,6 +60,7 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
   const [previewItem, setPreviewItem] = useState<PayrollLineItem | null>(null);
 
   const activeRun = payrollRuns.find((r) => r.month === selectedMonth);
+  const canReopen = userRole === 'vendor' || userRole === 'super_admin';
 
   const handleCalculatePayroll = async () => {
     setLoading(true);
@@ -62,10 +70,20 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
         method: 'POST',
         body: JSON.stringify({ month: selectedMonth, academicYear }),
       });
-      setNotice(`Payroll calculated cleanly for ${selectedMonth}.`);
+      setNotice(
+        tx(
+          lang,
+          `Payroll calculated cleanly for ${selectedMonth}.`,
+          `${selectedMonth} کا پے رول کامیابی سے تیار کر دیا گیا ہے۔`
+        )
+      );
       await onRefresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Could not calculate payroll.');
+      setNotice(
+        err instanceof Error
+          ? err.message
+          : tx(lang, 'Could not calculate payroll.', 'پے رول تیار نہیں ہو سکا۔')
+      );
     } finally {
       setLoading(false);
     }
@@ -74,13 +92,26 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
   const handleStatusChange = async (status: PayrollRun['status']) => {
     if (!activeRun) return;
     setLoading(true);
+    setNotice(null);
     try {
       await apiRequest(`/api/payroll/${activeRun.id}/status`, {
         method: 'PUT',
         body: JSON.stringify({ status }),
       });
-      setNotice(`Payroll run ${activeRun.month} marked as ${status}.`);
+      setNotice(
+        tx(
+          lang,
+          `Payroll run ${activeRun.month} marked as ${status}.`,
+          `پے رول ${activeRun.month} کی کیفیت "${translateStatus(status, lang)}" کر دی گئی ہے۔`
+        )
+      );
       await onRefresh();
+    } catch (err) {
+      setNotice(
+        err instanceof Error
+          ? err.message
+          : tx(lang, 'Status update failed.', 'کیفیت تبدیل نہیں ہو سکی۔')
+      );
     } finally {
       setLoading(false);
     }
@@ -136,9 +167,14 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
     const emp = employees.find((e) => e.employeeId === item.employeeId);
     const cleanPhone = (emp?.phone || '').replace(/\D/g, '');
     const target = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
-    const msg = `Assalamu Alaikum ${item.employeeName}, your ${activeRun?.month} salary of ${formatCurrencyINR(
-      item.netPayable
-    )} has been processed by ${tenant.institutionName} (${tenant.brand} StaffPay).`;
+    const msg =
+      lang === 'ur'
+        ? `السلام علیکم ${item.employeeName}، آپ کی ${activeRun?.month} کی خالص تنخواہ ${formatCurrencyINR(
+            item.netPayable
+          )} ادارہ ${tenant.institutionName} (${tenant.brand} StaffPay) کی جانب سے تیار کر دی گئی ہے۔`
+        : `Assalamu Alaikum ${item.employeeName}, your ${activeRun?.month} salary of ${formatCurrencyINR(
+            item.netPayable
+          )} has been processed by ${tenant.institutionName} (${tenant.brand} StaffPay).`;
     window.open(`https://wa.me/${target}?text=${encodeURIComponent(msg)}`, '_blank', 'noopener,noreferrer');
   };
 
@@ -147,12 +183,24 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-bold text-[#072f5e]">
-            Monthly Payroll Engine & Statutory Compliance
+            {tx(
+              lang,
+              'Monthly Payroll Engine & Statutory Compliance',
+              'ماہانہ پے رول انجن اور قانونی کٹوتیاں'
+            )}
           </h2>
           <p className="text-sm text-slate-500">
             {capabilities.indianStatutoryPayroll
-              ? 'Indian Statutory Rules Active: PF 12% · ESIC 0.75% · Professional Tax · TDS · Bank Transfer Sheet'
-              : 'Basic / Standard Salary Sheet & Payslip Engine (Upgrade to Advance for PF/ESIC/PT/TDS)'}
+              ? tx(
+                  lang,
+                  'Indian Statutory Rules Active: PF 12% · ESIC 0.75% · Professional Tax · TDS · Bank Transfer Sheet',
+                  'قانونی قواعد فعال ہیں: PF 12% · ESIC 0.75% · پروفیشنل ٹیکس · TDS · بینک ٹرانسفر شیٹ'
+                )
+              : tx(
+                  lang,
+                  'Basic / Standard Salary Sheet & Payslip Engine (Upgrade to Advance for PF/ESIC/PT/TDS)',
+                  'بنیادی / اسٹینڈرڈ تنخواہ شیٹ اور پے سلپ انجن (PF/ESIC کے لیے ایڈوانس پلان درکار ہے)'
+                )}
           </p>
         </div>
 
@@ -162,8 +210,8 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
             onChange={(e) => setAcademicYear(e.target.value)}
             className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-[#072f5e]"
           >
-            <option value="2026-2027">AY 2026-2027</option>
-            <option value="2025-2026">AY 2025-2026</option>
+            <option value="2026-2027">{tx(lang, 'AY 2026-2027', 'تعلیمی سال 2026-2027')}</option>
+            <option value="2025-2026">{tx(lang, 'AY 2025-2026', 'تعلیمی سال 2025-2026')}</option>
           </select>
           <input
             type="month"
@@ -178,7 +226,11 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#0077d9] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0062b5] disabled:opacity-50 cursor-pointer whitespace-nowrap"
           >
             <Calculator className="h-4 w-4" />
-            <span>{activeRun ? 'Recalculate Payroll' : 'Generate Payroll Run'}</span>
+            <span>
+              {activeRun
+                ? tx(lang, 'Recalculate Payroll', 'پے رول دوبارہ حساب کریں')
+                : tx(lang, 'Generate Payroll Run', 'پے رول تیار کریں')}
+            </span>
           </button>
         </div>
       </div>
@@ -192,7 +244,9 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
       {/* Existing Months Quick Tabs */}
       {payrollRuns.length > 0 && (
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-slate-500">Saved Runs:</span>
+          <span className="text-xs font-medium text-slate-500">
+            {tx(lang, 'Saved Runs:', 'محفوظ شدہ ماہ:')}
+          </span>
           {payrollRuns.map((r) => (
             <button
               key={r.id}
@@ -204,7 +258,7 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
                   : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
               }`}
             >
-              {r.month} · {r.status}
+              {r.month} · {translateStatus(r.status, lang)}
             </button>
           ))}
         </div>
@@ -214,10 +268,18 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
         <div className="rounded-xl border border-slate-200 bg-white p-10 text-center space-y-3">
           <FileSpreadsheet className="mx-auto h-10 w-10 text-[#0077d9]" />
           <h3 className="text-base font-bold text-[#072f5e]">
-            No Payroll Run Generated for {selectedMonth}
+            {tx(
+              lang,
+              `No Payroll Run Generated for ${selectedMonth}`,
+              `${selectedMonth} کے لیے ابھی پے رول تیار نہیں کیا گیا`
+            )}
           </h3>
           <p className="mx-auto max-w-md text-xs text-slate-500">
-            Click &ldquo;Generate Payroll Run&rdquo; to pull attendance, late minutes, overtime, approved leaves, and statutory PF/ESIC/PT/TDS deductions for all active staff.
+            {tx(
+              lang,
+              'Click "Generate Payroll Run" to pull attendance, late minutes, overtime, approved leaves, and statutory deductions for all active staff.',
+              'حاضری، تاخیر، اوور ٹائم، منظور شدہ رخصتیں اور قانونی کٹوتیاں خودکار شامل کرنے کے لیے "پے رول تیار کریں" دبائیں۔'
+            )}
           </p>
         </div>
       ) : (
@@ -225,27 +287,31 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
           {/* Summary KPI Bar & Workflow */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
             <div className="rounded-xl border border-slate-200 bg-white p-4">
-              <div className="text-xs text-slate-500">Gross Payroll</div>
+              <div className="text-xs text-slate-500">{tx(lang, 'Gross Payroll', 'کل مجموعی تنخواہ')}</div>
               <div className="mt-1 font-mono text-xl font-bold tabular-nums text-[#072f5e]">
                 {formatCurrencyINR(activeRun.totalGross)}
               </div>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4">
-              <div className="text-xs text-slate-500">Total Deductions & Statutory</div>
+              <div className="text-xs text-slate-500">
+                {tx(lang, 'Total Deductions & Statutory', 'کل کٹوتیاں اور ٹیکس')}
+              </div>
               <div className="mt-1 font-mono text-xl font-bold tabular-nums text-red-600">
                 {formatCurrencyINR(activeRun.totalDeductions)}
               </div>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4">
-              <div className="text-xs text-slate-500">Net Bank Disbursement</div>
+              <div className="text-xs text-slate-500">
+                {tx(lang, 'Net Bank Disbursement', 'خالص قابلِ ادائیگی رقم')}
+              </div>
               <div className="mt-1 font-mono text-xl font-bold tabular-nums text-[#2e9e6b]">
                 {formatCurrencyINR(activeRun.totalNetPayable)}
               </div>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-col justify-between gap-2">
               <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-500">Run Status</span>
-                <span className="font-bold text-[#0077d9]">{activeRun.status}</span>
+                <span className="text-slate-500">{tx(lang, 'Run Status', 'کیفیت')}</span>
+                <span className="font-bold text-[#0077d9]">{translateStatus(activeRun.status, lang)}</span>
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {activeRun.status === 'Draft' && (
@@ -254,7 +320,7 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
                     onClick={() => handleStatusChange('Reviewed')}
                     className="flex-1 rounded-lg bg-[#18a4d9] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#148bb8] cursor-pointer"
                   >
-                    Mark Reviewed
+                    {tx(lang, 'Mark Reviewed', 'جانچ مکمل')}
                   </button>
                 )}
                 {activeRun.status !== 'Approved' && (
@@ -264,7 +330,17 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
                     className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-[#2e9e6b] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#248257] cursor-pointer"
                   >
                     <ShieldCheck className="h-3.5 w-3.5" />
-                    <span>Approve</span>
+                    <span>{tx(lang, 'Approve', 'منظور کریں')}</span>
+                  </button>
+                )}
+                {activeRun.status === 'Approved' && canReopen && (
+                  <button
+                    type="button"
+                    onClick={() => handleStatusChange('Draft')}
+                    className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 cursor-pointer"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>{tx(lang, 'Reopen Draft', 'دوبارہ کھولیں')}</span>
                   </button>
                 )}
                 <button
@@ -273,7 +349,7 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#072f5e] hover:bg-[#eef4fc] cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>Bank CSV</span>
+                  <span>{tx(lang, 'Bank CSV', 'بینک CSV')}</span>
                 </button>
               </div>
             </div>
@@ -281,22 +357,22 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
 
           {/* Payroll Table */}
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-            <table className="w-full text-left text-xs">
+            <table className="w-full text-start text-xs">
               <thead className="border-b border-slate-200 bg-slate-50 text-[#072f5e]">
                 <tr>
-                  <th className="px-4 py-3 font-semibold">Employee</th>
-                  <th className="px-4 py-3 font-semibold text-right">Days (P/L/A)</th>
-                  <th className="px-4 py-3 font-semibold text-right">Earned + OT + Bonus</th>
-                  <th className="px-4 py-3 font-semibold text-right">Late Fine / Adv</th>
+                  <th className="px-4 py-3 font-semibold">{tx(lang, 'Employee', 'ملازم')}</th>
+                  <th className="px-4 py-3 font-semibold text-end">{tx(lang, 'Days (P/L/A)', 'حاضری / رخصت / غیرحاضر')}</th>
+                  <th className="px-4 py-3 font-semibold text-end">{tx(lang, 'Earned + OT + Bonus', 'اجرت + اوورٹائم + بونس')}</th>
+                  <th className="px-4 py-3 font-semibold text-end">{tx(lang, 'Late Fine / Adv', 'جرمانہ / ایڈوانس')}</th>
                   {capabilities.indianStatutoryPayroll && (
                     <>
-                      <th className="px-4 py-3 font-semibold text-right">PF 12%</th>
-                      <th className="px-4 py-3 font-semibold text-right">ESIC 0.75%</th>
-                      <th className="px-4 py-3 font-semibold text-right">PT + TDS</th>
+                      <th className="px-4 py-3 font-semibold text-end">PF 12%</th>
+                      <th className="px-4 py-3 font-semibold text-end">ESIC 0.75%</th>
+                      <th className="px-4 py-3 font-semibold text-end">PT + TDS</th>
                     </>
                   )}
-                  <th className="px-4 py-3 font-semibold text-right">Net Payable</th>
-                  <th className="px-4 py-3 font-semibold text-right">Payslip & Actions</th>
+                  <th className="px-4 py-3 font-semibold text-end">{tx(lang, 'Net Payable', 'خالص تنخواہ')}</th>
+                  <th className="px-4 py-3 font-semibold text-end">{tx(lang, 'Payslip & Actions', 'پے سلپ اور اقدامات')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -310,15 +386,15 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
                           {item.employeeId} · {item.department}
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums">
+                      <td className="px-4 py-3 text-end font-mono tabular-nums">
                         {item.presentDays} / {item.leaveDays} / {item.absentDays}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums">
+                      <td className="px-4 py-3 text-end font-mono tabular-nums">
                         <div className="font-semibold text-[#072f5e]">
                           {formatCurrencyINR(item.grossEarnings)}
                         </div>
                         <div className="text-[11px] text-slate-500">
-                          OT {formatCurrencyINR(item.overtimePay)} · Bonus{' '}
+                          {tx(lang, 'OT', 'اوورٹائم')} {formatCurrencyINR(item.overtimePay)} · {tx(lang, 'Bonus', 'بونس')}{' '}
                           {isEditing ? (
                             <input
                               type="number"
@@ -329,17 +405,17 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
                                   bonusAllowance: Number(e.target.value),
                                 })
                               }
-                              className="w-16 rounded border border-[#0077d9] bg-white px-1 py-0.5 text-right"
+                              className="w-16 rounded border border-[#0077d9] bg-white px-1 py-0.5 text-end"
                             />
                           ) : (
                             formatCurrencyINR(item.bonusAllowance)
                           )}
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums">
+                      <td className="px-4 py-3 text-end font-mono tabular-nums">
                         <div>{formatCurrencyINR(item.lateFineDeduction)}</div>
                         <div className="text-[11px] text-slate-500">
-                          Adv{' '}
+                          {tx(lang, 'Adv', 'ایڈوانس')}{' '}
                           {isEditing ? (
                             <input
                               type="number"
@@ -350,7 +426,7 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
                                   advanceLoanDeduction: Number(e.target.value),
                                 })
                               }
-                              className="w-16 rounded border border-[#0077d9] bg-white px-1 py-0.5 text-right"
+                              className="w-16 rounded border border-[#0077d9] bg-white px-1 py-0.5 text-end"
                             />
                           ) : (
                             formatCurrencyINR(item.advanceLoanDeduction)
@@ -359,21 +435,21 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
                       </td>
                       {capabilities.indianStatutoryPayroll && (
                         <>
-                          <td className="px-4 py-3 text-right font-mono tabular-nums">
+                          <td className="px-4 py-3 text-end font-mono tabular-nums">
                             {formatCurrencyINR(item.pfDeduction)}
                           </td>
-                          <td className="px-4 py-3 text-right font-mono tabular-nums">
+                          <td className="px-4 py-3 text-end font-mono tabular-nums">
                             {formatCurrencyINR(item.esicDeduction)}
                           </td>
-                          <td className="px-4 py-3 text-right font-mono tabular-nums">
+                          <td className="px-4 py-3 text-end font-mono tabular-nums">
                             {formatCurrencyINR(item.professionalTax + item.tdsDeduction)}
                           </td>
                         </>
                       )}
-                      <td className="px-4 py-3 text-right font-mono text-sm font-bold tabular-nums text-[#2e9e6b]">
+                      <td className="px-4 py-3 text-end font-mono text-sm font-bold tabular-nums text-[#2e9e6b]">
                         {formatCurrencyINR(item.netPayable)}
                       </td>
-                      <td className="px-4 py-3 text-right">
+                      <td className="px-4 py-3 text-end">
                         <div className="inline-flex items-center gap-1.5">
                           {activeRun.status !== 'Approved' &&
                             (isEditing ? (
@@ -383,7 +459,7 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
                                 className="inline-flex items-center gap-1 rounded bg-[#2e9e6b] px-2 py-1 text-[11px] font-semibold text-white cursor-pointer"
                               >
                                 <CheckCircle2 className="h-3 w-3" />
-                                <span>Save</span>
+                                <span>{tx(lang, 'Save', 'محفوظ')}</span>
                               </button>
                             ) : (
                               <button
@@ -397,7 +473,7 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
                                 }
                                 className="rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
                               >
-                                Adjust
+                                {tx(lang, 'Adjust', 'ترمیم')}
                               </button>
                             ))}
                           <button
@@ -406,13 +482,13 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
                             className="inline-flex items-center gap-1 rounded bg-[#0077d9] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0062b5] cursor-pointer"
                           >
                             <Printer className="h-3 w-3" />
-                            <span>Payslip</span>
+                            <span>{tx(lang, 'Payslip', 'پے سلپ')}</span>
                           </button>
                           {capabilities.whatsappAlerts && (
                             <button
                               type="button"
                               onClick={() => handleWhatsApp(item)}
-                              title="Send WhatsApp Summary"
+                              title={tx(lang, 'Send WhatsApp Summary', 'واٹس ایپ پیغام بھیجیں')}
                               className="rounded bg-[#2e9e6b]/10 p-1.5 text-[#2e9e6b] hover:bg-[#2e9e6b] hover:text-white transition-colors cursor-pointer"
                             >
                               <MessageCircle className="h-3.5 w-3.5" />
@@ -436,6 +512,7 @@ export const PayrollModule: React.FC<PayrollModuleProps> = ({
           tenant={tenant}
           phone={employees.find((e) => e.employeeId === previewItem.employeeId)?.phone}
           allowWhatsApp={capabilities.whatsappAlerts}
+          lang={lang}
           onClose={() => setPreviewItem(null)}
         />
       )}

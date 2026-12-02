@@ -11,6 +11,7 @@ import type {
   BrandKey,
   Employee,
   LeaveRequest,
+  OrganizationSummary,
   PayrollRun,
   SecurityAuditLog,
   Shift,
@@ -18,12 +19,13 @@ import type {
   TenantConfig,
   WorkReport,
 } from './types/erp';
-import { ApiError, apiRequest, getStoredToken, setStoredToken } from './utils/api';
+import { ApiError, apiRequest, setStoredToken } from './utils/api';
 import type { PlanCapabilities } from './utils/planMatrix';
 
 interface BootstrapPayload {
   tenant: TenantConfig;
   capabilities: PlanCapabilities;
+  organizations?: OrganizationSummary[];
   shifts: Shift[];
   employees?: Employee[];
   employee?: Employee;
@@ -45,16 +47,16 @@ function detectPortalFromPath(pathname: string): 'user' | 'login' {
 
 function detectModuleFromPath(pathname: string): ModuleKey {
   const lower = pathname.toLowerCase();
-  if (lower.includes('/modules/supreme')) return 'supreme';
-  if (lower.includes('/modules/settings')) return 'settings';
-  if (lower.includes('/modules/employees')) return 'employees';
-  if (lower.includes('/modules/shifts')) return 'shifts';
-  if (lower.includes('/modules/attendance')) return 'attendance';
-  if (lower.includes('/modules/biometric')) return 'biometric';
-  if (lower.includes('/modules/leaves')) return 'leaves';
-  if (lower.includes('/modules/payroll')) return 'payroll';
-  if (lower.includes('/modules/workreports')) return 'workReports';
-  if (lower.includes('/modules/audit')) return 'audit';
+  if (lower.includes('/supreme')) return 'supreme';
+  if (lower.includes('/settings')) return 'settings';
+  if (lower.includes('/employees')) return 'employees';
+  if (lower.includes('/shifts')) return 'shifts';
+  if (lower.includes('/attendance')) return 'attendance';
+  if (lower.includes('/biometric')) return 'biometric';
+  if (lower.includes('/leaves')) return 'leaves';
+  if (lower.includes('/payroll')) return 'payroll';
+  if (lower.includes('/work-reports') || lower.includes('/workreports')) return 'workReports';
+  if (lower.includes('/audit')) return 'audit';
   return 'overview';
 }
 
@@ -70,12 +72,13 @@ export default function App() {
     institutionName: string;
   }>({
     brand: 'TaleemPro',
-    subdomain: 'payroll.taleempro.com',
-    institutionName: 'Al-Noor International Academy & Trust',
+    subdomain: 'payroll.technoevident.tech',
+    institutionName: 'Techno Evident',
   });
 
   const [user, setUser] = useState<AuthUser | null>(null);
   const [data, setData] = useState<BootstrapPayload | null>(null);
+  const [subscriptionHoldReason, setSubscriptionHoldReason] = useState<string | null>(null);
   const [initializing, setInitializing] = useState(true);
   const [activeModule, setActiveModule] = useState<ModuleKey>(() =>
     detectModuleFromPath(window.location.pathname)
@@ -114,23 +117,41 @@ export default function App() {
     setStoredToken(null);
     setUser(null);
     setData(null);
+    setSubscriptionHoldReason(null);
     navigateUrl(currentPortal === 'login' ? '/login' : '/user');
   }, [navigateUrl]);
 
   const loadBootstrap = useCallback(async () => {
     try {
       const res = await apiRequest<BootstrapPayload>('/api/bootstrap');
+      setSubscriptionHoldReason(null);
       setData(res);
+      if (res?.tenant) {
+        setPublicBrand({
+          brand: res.tenant.brand,
+          subdomain: res.tenant.subdomain,
+          institutionName: res.tenant.institutionName,
+        });
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setStoredToken(null);
         setUser(null);
         setData(null);
+      } else if (
+        (err instanceof ApiError && (err.status === 403 || err.code === 'SUBSCRIPTION_HOLD')) ||
+        (err instanceof Error && /On Hold|Suspended/i.test(err.message))
+      ) {
+        setSubscriptionHoldReason(
+          err instanceof Error
+            ? err.message
+            : 'Organization subscription is currently On Hold or Suspended.'
+        );
       }
     }
   }, []);
 
-  // Initial load: check public brand & restore active session if present
+  // Initial load: check public brand & restore active HttpOnly cookie session if present
   useEffect(() => {
     let active = true;
     (async () => {
@@ -145,17 +166,14 @@ export default function App() {
         // fallback defaults
       }
 
-      const token = getStoredToken();
-      if (token) {
-        try {
-          const me = await apiRequest<{ user: AuthUser }>('/api/auth/me');
-          if (active) {
-            setUser(me.user);
-            await loadBootstrap();
-          }
-        } catch {
-          setStoredToken(null);
+      try {
+        const me = await apiRequest<{ user: AuthUser }>('/api/auth/me');
+        if (active && me?.user) {
+          setUser(me.user);
+          await loadBootstrap();
         }
+      } catch {
+        setStoredToken(null);
       }
       if (active) setInitializing(false);
     })();
@@ -195,7 +213,7 @@ export default function App() {
     });
     await loadBootstrap();
     if (loggedUser.portal === 'login') {
-      navigateUrl('/login/modules/StaffSelfService/index.php');
+      navigateUrl('/login/self-service');
     } else {
       const startMod: ModuleKey = loggedUser.role === 'vendor' ? 'supreme' : 'overview';
       setActiveModule(startMod);
@@ -208,10 +226,50 @@ export default function App() {
     navigateUrl(MODULE_PATHS[mod]);
   };
 
+  const handleSwitchOrganization = async (orgId: string) => {
+    await apiRequest(`/api/organizations/${orgId}/switch`, { method: 'POST' });
+    setUser((prev) => (prev ? { ...prev, tenantId: orgId } : prev));
+    await loadBootstrap();
+  };
+
   if (initializing) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#f4f7fb] text-sm font-semibold text-[#072f5e]">
-        Loading Techno StaffPay ERP...
+        {lang === 'ur' ? 'ٹیکنو اسٹاف پے ای آر پی لوڈ ہو رہا ہے...' : 'Loading Techno StaffPay ERP...'}
+      </div>
+    );
+  }
+
+  if (subscriptionHoldReason) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#f4f7fb] p-4">
+        <div className="w-full max-w-md rounded-xl border border-orange-200 bg-white p-6 text-center space-y-4">
+          <div className="text-lg font-bold text-[#072f5e]">{publicBrand.institutionName}</div>
+          <div className="rounded-lg border border-orange-200 bg-orange-50 px-4 py-3 text-sm font-medium text-orange-800">
+            {subscriptionHoldReason}
+          </div>
+          <p className="text-xs text-slate-500">
+            {lang === 'ur'
+              ? 'سبسکرپشن کی ادائیگی یا تجدید کے لیے براہِ کرم ٹیکنو ایویڈنٹ سپورٹ سے رابطہ کریں۔'
+              : 'Please contact Techno Evident Support to renew or reactivate your subscription.'}
+          </p>
+          <div className="flex justify-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setLang((l) => (l === 'en' ? 'ur' : 'en'))}
+              className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-[#072f5e] cursor-pointer"
+            >
+              {lang === 'en' ? 'اردو' : 'English'}
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="rounded-lg bg-[#072f5e] px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+            >
+              {lang === 'ur' ? 'سائن آؤٹ کریں' : 'Sign Out'}
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
@@ -245,7 +303,7 @@ export default function App() {
     );
   }
 
-  // Authenticated Employee Self-Service Portal (/login/modules/StaffSelfService/index.php)
+  // Authenticated Employee Self-Service Portal (/login/self-service)
   if (user.portal === 'login' && data.employee) {
     return (
       <StaffSelfService
@@ -265,12 +323,14 @@ export default function App() {
     );
   }
 
-  // Authenticated Authorities & Management Workspace (/user/modules/...)
+  // Authenticated Authorities & Management Workspace (/user/...)
   return (
     <AuthoritiesWorkspace
       user={user}
       tenant={data.tenant}
       capabilities={data.capabilities}
+      organizations={data.organizations || []}
+      onSwitchOrganization={handleSwitchOrganization}
       shifts={data.shifts}
       employees={data.employees || []}
       devices={data.devices || []}

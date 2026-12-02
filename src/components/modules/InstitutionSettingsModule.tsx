@@ -1,17 +1,20 @@
-import React, { useState } from 'react';
-import { Building2, MapPin, Save, Shield, UserPlus } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Building2, CalendarCheck, Edit3, MapPin, Save, Shield, UserPlus, X } from 'lucide-react';
+import { translateRole, translateStatus, tx, type Language } from '../../i18n/translations';
 import type { StaffAccountInfo, TenantConfig } from '../../types/erp';
 import { apiRequest } from '../../utils/api';
 
 interface InstitutionSettingsModuleProps {
   tenant: TenantConfig;
   staffAccounts: StaffAccountInfo[];
+  lang: Language;
   onRefresh: () => Promise<void>;
 }
 
 export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps> = ({
   tenant,
   staffAccounts,
+  lang,
   onRefresh,
 }) => {
   const [institutionName, setInstitutionName] = useState(tenant.institutionName);
@@ -19,10 +22,45 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
   const [institutionPhone, setInstitutionPhone] = useState(tenant.institutionPhone);
   const [institutionEmail, setInstitutionEmail] = useState(tenant.institutionEmail);
   const [branchesText, setBranchesText] = useState(tenant.branches.join(', '));
+  const defaultPolicy = tenant.leavePolicy || {
+    casualLeavesPerYear: 12,
+    sickLeavesPerYear: 10,
+    earnedLeavesPerYear: 15,
+    carryForwardAllowed: true,
+    maxConsecutiveDays: 5,
+    noticeDaysRequired: 2,
+    policyNotes: 'Apply at least 2 days in advance for planned Casual/Earned leave. Medical proof is required for Sick leave exceeding 2 consecutive days.',
+  };
+
   const [geofence, setGeofence] = useState(tenant.geofence);
   const [rules, setRules] = useState(tenant.payrollRules);
+  const [leavePolicy, setLeavePolicy] = useState(defaultPolicy);
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  // Sync when tenant switches
+  useEffect(() => {
+    setInstitutionName(tenant.institutionName);
+    setInstitutionAddress(tenant.institutionAddress);
+    setInstitutionPhone(tenant.institutionPhone);
+    setInstitutionEmail(tenant.institutionEmail);
+    setBranchesText(tenant.branches.join(', '));
+    setGeofence(tenant.geofence);
+    setRules(tenant.payrollRules);
+    setLeavePolicy(
+      tenant.leavePolicy || {
+        casualLeavesPerYear: 12,
+        sickLeavesPerYear: 10,
+        earnedLeavesPerYear: 15,
+        carryForwardAllowed: true,
+        maxConsecutiveDays: 5,
+        noticeDaysRequired: 2,
+        policyNotes:
+          'Apply at least 2 days in advance for planned Casual/Earned leave. Medical proof is required for Sick leave exceeding 2 consecutive days.',
+      }
+    );
+    setNewBranch(tenant.branches[0] || 'Main Campus');
+  }, [tenant]);
 
   // Create staff portal ID form
   const [newUsername, setNewUsername] = useState('');
@@ -30,6 +68,16 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
   const [newRole, setNewRole] = useState<'admin' | 'manager'>('admin');
   const [newBranch, setNewBranch] = useState(tenant.branches[0] || 'Main Campus');
   const [newPassword, setNewPassword] = useState('');
+
+  // Edit authority account modal
+  const [editingAccount, setEditingAccount] = useState<StaffAccountInfo | null>(null);
+  const [editAccForm, setEditAccForm] = useState({
+    displayName: '',
+    role: 'admin' as StaffAccountInfo['role'],
+    branch: '',
+    active: true,
+    newPassword: '',
+  });
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,12 +97,19 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
             .filter(Boolean),
           geofence,
           payrollRules: rules,
+          leavePolicy,
         }),
       });
-      setNotice('Institution setup, statutory payroll rules, and campus GPS geofence updated.');
+      setNotice(
+        tx(
+          lang,
+          'Institution setup, statutory payroll rules, and campus GPS geofence updated.',
+          'ادارے کی تفصیلات، تنخواہ کے قواعد اور کیمپس جی پی ایس جیو فینس محفوظ ہو گئے۔'
+        )
+      );
       await onRefresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Save failed.');
+      setNotice(err instanceof Error ? err.message : tx(lang, 'Save failed.', 'محفوظ نہیں ہو سکا۔'));
     } finally {
       setSaving(false);
     }
@@ -88,10 +143,56 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
       setNewUsername('');
       setNewDisplayName('');
       setNewPassword('');
-      setNotice('Role-based administrative staff ID created.');
+      setNotice(
+        tx(
+          lang,
+          'Role-based administrative staff ID created.',
+          'نیا انتظامی صارف اکاؤنٹ تیار کر دیا گیا ہے۔'
+        )
+      );
       await onRefresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Could not create account.');
+      setNotice(err instanceof Error ? err.message : tx(lang, 'Could not create account.', 'اکاؤنٹ نہیں بن سکا۔'));
+    }
+  };
+
+  const openEditAccount = (acc: StaffAccountInfo) => {
+    setEditingAccount(acc);
+    setEditAccForm({
+      displayName: acc.displayName,
+      role: acc.role,
+      branch: acc.branch,
+      active: acc.active,
+      newPassword: '',
+    });
+  };
+
+  const handleUpdateAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingAccount) return;
+    setNotice(null);
+    try {
+      await apiRequest(`/api/staff-accounts/${editingAccount.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          displayName: editAccForm.displayName,
+          role: editingAccount.role === 'vendor' ? undefined : editAccForm.role,
+          branch: editAccForm.branch,
+          active: editAccForm.active,
+          newPassword: editAccForm.newPassword || undefined,
+        }),
+      });
+      setEditingAccount(null);
+      setNotice(
+        tx(
+          lang,
+          `Updated authority account "${editingAccount.username}".`,
+          `انتظامی اکاؤنٹ "${editingAccount.username}" اپ ڈیٹ کر دیا گیا ہے۔`
+        )
+      );
+      await onRefresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : tx(lang, 'Update failed.', 'اپ ڈیٹ ناکام رہا۔'));
     }
   };
 
@@ -107,10 +208,18 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
     <div className="space-y-6">
       <div>
         <h2 className="text-xl font-bold text-[#072f5e]">
-          Institution Setup, Statutory Payroll & GPS Geofence
+          {tx(
+            lang,
+            'Institution Setup, Statutory Payroll & GPS Geofence',
+            'ادارے کا سیٹ اپ، پے رول قواعد اور جی پی ایس جیو فینس'
+          )}
         </h2>
         <p className="text-sm text-slate-500">
-          Configure institution identity, Indian PF/ESIC/PT/TDS parameters, late fine & overtime multipliers, and role-based management IDs.
+          {tx(
+            lang,
+            'Configure institution identity, Indian PF/ESIC/PT/TDS parameters, late fine & overtime multipliers, and role-based management IDs.',
+            'ادارے کی شناخت، قانونی PF/ESIC/PT/TDS کٹوتیاں، تاخیر جرمانہ، اوور ٹائم اور انتظامی اکاؤنٹس ترتیب دیں۔'
+          )}
         </p>
       </div>
 
@@ -126,11 +235,15 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
           <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
             <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
               <Building2 className="h-5 w-5 text-[#0077d9]" />
-              <h3 className="text-base font-bold text-[#072f5e]">Institution & Multi-Branch Setup</h3>
+              <h3 className="text-base font-bold text-[#072f5e]">
+                {tx(lang, 'Institution & Multi-Branch Setup', 'ادارے اور برانچز کی تفصیلات')}
+              </h3>
             </div>
             <div className="space-y-3">
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Institution / Organization Name</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Institution / Organization Name', 'ادارے / تنظیم کا نام')}
+                </label>
                 <input
                   value={institutionName}
                   onChange={(e) => setInstitutionName(e.target.value)}
@@ -138,7 +251,9 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Address</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Address', 'پتہ')}
+                </label>
                 <input
                   value={institutionAddress}
                   onChange={(e) => setInstitutionAddress(e.target.value)}
@@ -147,7 +262,9 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-[#072f5e] mb-1">Phone</label>
+                  <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                    {tx(lang, 'Phone', 'فون نمبر')}
+                  </label>
                   <input
                     value={institutionPhone}
                     onChange={(e) => setInstitutionPhone(e.target.value)}
@@ -155,7 +272,9 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-[#072f5e] mb-1">Payroll Email</label>
+                  <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                    {tx(lang, 'Payroll Email', 'پے رول ای میل')}
+                  </label>
                   <input
                     value={institutionEmail}
                     onChange={(e) => setInstitutionEmail(e.target.value)}
@@ -165,7 +284,7 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#072f5e] mb-1">
-                  Campuses / Branches (comma-separated)
+                  {tx(lang, 'Campuses / Branches (comma-separated)', 'کیمپس / برانچز (کوما سے جدا)')}
                 </label>
                 <input
                   value={branchesText}
@@ -181,14 +300,16 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2">
                 <MapPin className="h-5 w-5 text-[#2e9e6b]" />
-                <h3 className="text-base font-bold text-[#072f5e]">Office GPS Geofence</h3>
+                <h3 className="text-base font-bold text-[#072f5e]">
+                  {tx(lang, 'Office GPS Geofence', 'دفتر / کیمپس جی پی ایس حد')}
+                </h3>
               </div>
               <button
                 type="button"
                 onClick={handleUseCurrentGps}
                 className="text-xs font-semibold text-[#0077d9] hover:underline cursor-pointer"
               >
-                Use Current Browser GPS
+                {tx(lang, 'Use Current Browser GPS', 'موجودہ لوکیشن حاصل کریں')}
               </button>
             </div>
             <div className="space-y-3">
@@ -199,10 +320,18 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   onChange={(e) => setGeofence({ ...geofence, enabled: e.target.checked })}
                   className="h-4 w-4 rounded border-slate-300 text-[#0077d9]"
                 />
-                <span>Enforce GPS Campus Boundary on Mobile Self Check-In</span>
+                <span>
+                  {tx(
+                    lang,
+                    'Enforce GPS Campus Boundary on Mobile Self Check-In',
+                    'موبائل چیک ان پر کیمپس کی جی پی ایس حد لازمی کریں'
+                  )}
+                </span>
               </label>
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Geofence Label</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Geofence Label', 'حد کا نام')}
+                </label>
                 <input
                   value={geofence.label}
                   onChange={(e) => setGeofence({ ...geofence, label: e.target.value })}
@@ -211,7 +340,9 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
               </div>
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-[#072f5e] mb-1">Latitude</label>
+                  <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                    {tx(lang, 'Latitude', 'عرض بلد')}
+                  </label>
                   <input
                     type="number"
                     step="0.000001"
@@ -221,7 +352,9 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-[#072f5e] mb-1">Longitude</label>
+                  <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                    {tx(lang, 'Longitude', 'طول بلد')}
+                  </label>
                   <input
                     type="number"
                     step="0.000001"
@@ -231,7 +364,9 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-[#072f5e] mb-1">Radius (meters)</label>
+                  <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                    {tx(lang, 'Radius (meters)', 'دائرہ (میٹر)')}
+                  </label>
                   <input
                     type="number"
                     value={geofence.radiusMeters}
@@ -247,7 +382,11 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
         {/* Statutory Payroll Rules */}
         <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
           <h3 className="text-base font-bold text-[#072f5e] border-b border-slate-100 pb-3">
-            Indian Statutory Payroll, Late Fine & Overtime Rules
+            {tx(
+              lang,
+              'Indian Statutory Payroll, Late Fine & Overtime Rules',
+              'قانونی تنخواہ کٹوتیاں، تاخیر جرمانہ اور اوور ٹائم کے قواعد'
+            )}
           </h3>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 text-xs">
             <div className="space-y-2 rounded-lg border border-slate-100 p-3">
@@ -257,10 +396,10 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   checked={rules.pfEnabled}
                   onChange={(e) => setRules({ ...rules, pfEnabled: e.target.checked })}
                 />
-                <span>Provident Fund (PF)</span>
+                <span>{tx(lang, 'Provident Fund (PF)', 'پراویڈنٹ فنڈ (PF)')}</span>
               </label>
               <div>
-                <span className="text-slate-500">Employee PF %</span>
+                <span className="text-slate-500">{tx(lang, 'Employee PF %', 'ملازم PF فیصد')}</span>
                 <input
                   type="number"
                   step="0.1"
@@ -278,11 +417,11 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   checked={rules.esicEnabled}
                   onChange={(e) => setRules({ ...rules, esicEnabled: e.target.checked })}
                 />
-                <span>ESIC Contribution</span>
+                <span>{tx(lang, 'ESIC Contribution', 'ای ایس آئی سی (ESIC)')}</span>
               </label>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <span className="text-slate-500">ESIC %</span>
+                  <span className="text-slate-500">{tx(lang, 'ESIC %', 'ESIC فیصد')}</span>
                   <input
                     type="number"
                     step="0.05"
@@ -292,7 +431,7 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   />
                 </div>
                 <div>
-                  <span className="text-slate-500">Ceiling ₹</span>
+                  <span className="text-slate-500">{tx(lang, 'Ceiling ₹', 'زیادہ سے زیادہ حد ₹')}</span>
                   <input
                     type="number"
                     value={rules.esicWageCeiling}
@@ -310,11 +449,11 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   checked={rules.professionalTaxEnabled}
                   onChange={(e) => setRules({ ...rules, professionalTaxEnabled: e.target.checked })}
                 />
-                <span>Professional Tax & TDS</span>
+                <span>{tx(lang, 'Professional Tax & TDS', 'پروفیشنل ٹیکس اور TDS')}</span>
               </label>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <span className="text-slate-500">PT ₹/mo</span>
+                  <span className="text-slate-500">{tx(lang, 'PT ₹/mo', 'ماہانہ PT ₹')}</span>
                   <input
                     type="number"
                     value={rules.professionalTaxAmount}
@@ -323,7 +462,7 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   />
                 </div>
                 <div>
-                  <span className="text-slate-500">TDS %</span>
+                  <span className="text-slate-500">{tx(lang, 'TDS %', 'TDS فیصد')}</span>
                   <input
                     type="number"
                     step="0.5"
@@ -336,10 +475,12 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
             </div>
 
             <div className="space-y-2 rounded-lg border border-slate-100 p-3">
-              <div className="font-semibold text-[#072f5e]">Late Fine & Overtime</div>
+              <div className="font-semibold text-[#072f5e]">
+                {tx(lang, 'Late Fine & Overtime', 'تاخیر جرمانہ اور اوور ٹائم')}
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <span className="text-slate-500">Fine ₹/min</span>
+                  <span className="text-slate-500">{tx(lang, 'Fine ₹/min', 'جرمانہ ₹/منٹ')}</span>
                   <input
                     type="number"
                     value={rules.lateFinePerMinute}
@@ -348,7 +489,7 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   />
                 </div>
                 <div>
-                  <span className="text-slate-500">OT Mult (x)</span>
+                  <span className="text-slate-500">{tx(lang, 'OT Mult (x)', 'اوور ٹائم گنا (x)')}</span>
                   <input
                     type="number"
                     step="0.25"
@@ -362,6 +503,128 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
           </div>
         </div>
 
+        {/* Institution Leave Policy */}
+        <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+          <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
+            <CalendarCheck className="h-5 w-5 text-[#0077d9]" />
+            <div>
+              <h3 className="text-base font-bold text-[#072f5e]">
+                {tx(lang, 'Institution Leave Policy & Employee Quotas', 'ادارے کی رخصت پالیسی اور عملے کا سالانہ کوٹہ')}
+              </h3>
+              <p className="text-xs text-slate-500">
+                {tx(
+                  lang,
+                  'Employees automatically see these quotas, remaining balances, and rules inside their Self-Service Portal.',
+                  'ملازمین کو ان کے سیلف سروس پورٹل میں یہی سالانہ رخصت کا کوٹہ اور قواعد واضح نظر آئیں گے۔'
+                )}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 lg:grid-cols-5 text-xs">
+            <div>
+              <label className="block font-semibold text-[#072f5e] mb-1">
+                {tx(lang, 'Casual Leave / Year', 'سالانہ اتفاقیہ رخصت')}
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={leavePolicy.casualLeavesPerYear}
+                onChange={(e) =>
+                  setLeavePolicy({ ...leavePolicy, casualLeavesPerYear: Number(e.target.value) })
+                }
+                className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 font-mono text-sm"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-[#072f5e] mb-1">
+                {tx(lang, 'Sick Leave / Year', 'سالانہ بیماری رخصت')}
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={leavePolicy.sickLeavesPerYear}
+                onChange={(e) =>
+                  setLeavePolicy({ ...leavePolicy, sickLeavesPerYear: Number(e.target.value) })
+                }
+                className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 font-mono text-sm"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-[#072f5e] mb-1">
+                {tx(lang, 'Earned Leave / Year', 'سالانہ استحقاقی رخصت')}
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={leavePolicy.earnedLeavesPerYear}
+                onChange={(e) =>
+                  setLeavePolicy({ ...leavePolicy, earnedLeavesPerYear: Number(e.target.value) })
+                }
+                className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 font-mono text-sm"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-[#072f5e] mb-1">
+                {tx(lang, 'Max Consecutive Days', 'مسلسل زیادہ سے زیادہ دن')}
+              </label>
+              <input
+                type="number"
+                min={1}
+                value={leavePolicy.maxConsecutiveDays}
+                onChange={(e) =>
+                  setLeavePolicy({ ...leavePolicy, maxConsecutiveDays: Number(e.target.value) })
+                }
+                className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 font-mono text-sm"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-[#072f5e] mb-1">
+                {tx(lang, 'Advance Notice Days', 'پیشگی اطلاع (دن)')}
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={leavePolicy.noticeDaysRequired}
+                onChange={(e) =>
+                  setLeavePolicy({ ...leavePolicy, noticeDaysRequired: Number(e.target.value) })
+                }
+                className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 font-mono text-sm"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-3 text-xs">
+            <label className="flex items-center gap-2 font-semibold text-[#072f5e]">
+              <input
+                type="checkbox"
+                checked={leavePolicy.carryForwardAllowed}
+                onChange={(e) =>
+                  setLeavePolicy({ ...leavePolicy, carryForwardAllowed: e.target.checked })
+                }
+              />
+              <span>
+                {tx(
+                  lang,
+                  'Allow unused Earned Leave carry-forward to next academic year',
+                  'باقی ماندہ استحقاقی رخصت آئندہ تعلیمی سال میں منتقل کرنے کی اجازت دیں'
+                )}
+              </span>
+            </label>
+            <div>
+              <label className="block font-semibold text-[#072f5e] mb-1">
+                {tx(lang, 'Institution Leave Rules & Policy Notes (Visible to All Employees)', 'ادارے کی رخصت کے قواعد و ضوابط (عملے کو پورٹل میں نظر آئیں گے)')}
+              </label>
+              <textarea
+                rows={2}
+                value={leavePolicy.policyNotes}
+                onChange={(e) => setLeavePolicy({ ...leavePolicy, policyNotes: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] p-3 text-sm text-[#072f5e]"
+              />
+            </div>
+          </div>
+        </div>
+
         <div className="flex justify-end">
           <button
             type="submit"
@@ -369,7 +632,11 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
             className="inline-flex items-center gap-2 rounded-lg bg-[#0077d9] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#0062b5] cursor-pointer"
           >
             <Save className="h-4 w-4" />
-            <span>{saving ? 'Saving...' : 'Save Institution & Rules'}</span>
+            <span>
+              {saving
+                ? tx(lang, 'Saving...', 'محفوظ ہو رہا ہے...')
+                : tx(lang, 'Save Institution & Rules', 'ادارے اور قواعد کی ترتیبات محفوظ کریں')}
+            </span>
           </button>
         </div>
       </form>
@@ -382,11 +649,15 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
         >
           <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
             <UserPlus className="h-5 w-5 text-[#0077d9]" />
-            <h3 className="text-base font-bold text-[#072f5e]">Create Role-Based Staff ID</h3>
+            <h3 className="text-base font-bold text-[#072f5e]">
+              {tx(lang, 'Create Role-Based Staff ID', 'نیا انتظامی عملہ اکاؤنٹ بنائیں')}
+            </h3>
           </div>
           <div className="space-y-3">
             <div>
-              <label className="block text-xs font-semibold text-[#072f5e] mb-1">Username</label>
+              <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                {tx(lang, 'Username', 'یوزر نیم')}
+              </label>
               <input
                 required
                 value={newUsername}
@@ -396,29 +667,35 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#072f5e] mb-1">Display Name</label>
+              <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                {tx(lang, 'Display Name', 'مکمل نام')}
+              </label>
               <input
                 required
                 value={newDisplayName}
                 onChange={(e) => setNewDisplayName(e.target.value)}
-                placeholder="Zainab Khatoon (Payroll)"
+                placeholder={tx(lang, 'Zainab Khatoon (Payroll)', 'زینب خاتون (پے رول)')}
                 className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 text-sm"
               />
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Role</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Role', 'ذمہ داری / رول')}
+                </label>
                 <select
                   value={newRole}
                   onChange={(e) => setNewRole(e.target.value as 'admin' | 'manager')}
                   className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 text-sm"
                 >
-                  <option value="admin">Payroll Admin</option>
-                  <option value="manager">HR Manager</option>
+                  <option value="admin">{translateRole('admin', lang)}</option>
+                  <option value="manager">{translateRole('manager', lang)}</option>
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-[#072f5e] mb-1">Branch</label>
+                <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                  {tx(lang, 'Branch', 'برانچ')}
+                </label>
                 <select
                   value={newBranch}
                   onChange={(e) => setNewBranch(e.target.value)}
@@ -431,7 +708,9 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
               </div>
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#072f5e] mb-1">Initial Password (min 6 chars)</label>
+              <label className="block text-xs font-semibold text-[#072f5e] mb-1">
+                {tx(lang, 'Initial Password (min 6 chars)', 'ابتدائی پاس ورڈ (کم از کم 6 حروف)')}
+              </label>
               <input
                 type="password"
                 required
@@ -445,7 +724,7 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
               type="submit"
               className="w-full rounded-lg bg-[#0077d9] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0062b5] cursor-pointer"
             >
-              Create Staff ID
+              {tx(lang, 'Create Staff ID', 'انتظامی اکاؤنٹ بنائیں')}
             </button>
           </div>
         </form>
@@ -453,16 +732,18 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
         <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white lg:col-span-7">
           <div className="flex items-center gap-2 border-b border-slate-100 px-5 py-4">
             <Shield className="h-5 w-5 text-[#072f5e]" />
-            <h3 className="text-base font-bold text-[#072f5e]">Active Authorities Portal IDs</h3>
+            <h3 className="text-base font-bold text-[#072f5e]">
+              {tx(lang, 'Active Authorities Portal IDs', 'فعال انتظامی پورٹل اکاؤنٹس')}
+            </h3>
           </div>
-          <table className="w-full text-left text-xs">
+          <table className="w-full text-start text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-[#072f5e]">
               <tr>
-                <th className="px-4 py-3 font-semibold">Username</th>
-                <th className="px-4 py-3 font-semibold">Name & Role</th>
-                <th className="px-4 py-3 font-semibold">Branch</th>
-                <th className="px-4 py-3 font-semibold">Status</th>
-                <th className="px-4 py-3 font-semibold text-right">Action</th>
+                <th className="px-4 py-3 font-semibold">{tx(lang, 'Username', 'یوزر نیم')}</th>
+                <th className="px-4 py-3 font-semibold">{tx(lang, 'Name & Role', 'نام اور رول')}</th>
+                <th className="px-4 py-3 font-semibold">{tx(lang, 'Branch', 'برانچ')}</th>
+                <th className="px-4 py-3 font-semibold">{tx(lang, 'Status', 'کیفیت')}</th>
+                <th className="px-4 py-3 font-semibold text-end">{tx(lang, 'Action', 'اقدامات')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -471,24 +752,34 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                   <td className="px-4 py-3 font-mono font-semibold text-[#072f5e]">{acc.username}</td>
                   <td className="px-4 py-3">
                     <div className="font-semibold">{acc.displayName}</div>
-                    <div className="text-slate-500">{acc.role}</div>
+                    <div className="text-slate-500">{translateRole(acc.role, lang)}</div>
                   </td>
                   <td className="px-4 py-3">{acc.branch}</td>
                   <td className="px-4 py-3 font-semibold">
                     <span className={acc.active ? 'text-[#2e9e6b]' : 'text-red-600'}>
-                      {acc.active ? 'Active' : 'Disabled'}
+                      {acc.active ? translateStatus('Active', lang) : translateStatus('Inactive', lang)}
                     </span>
                   </td>
-                  <td className="px-4 py-3 text-right">
-                    {acc.role !== 'vendor' && (
+                  <td className="px-4 py-3 text-end">
+                    <div className="inline-flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => handleToggleAccount(acc)}
-                        className="rounded border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                        onClick={() => openEditAccount(acc)}
+                        className="rounded border border-slate-200 p-1 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                        title={tx(lang, 'Edit / Reset Password', 'ترمیم / پاس ورڈ تبدیل کریں')}
                       >
-                        {acc.active ? 'Disable' : 'Enable'}
+                        <Edit3 className="h-3.5 w-3.5" />
                       </button>
-                    )}
+                      {acc.role !== 'vendor' && (
+                        <button
+                          type="button"
+                          onClick={() => handleToggleAccount(acc)}
+                          className="rounded border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                        >
+                          {acc.active ? tx(lang, 'Disable', 'معطل کریں') : tx(lang, 'Enable', 'فعال کریں')}
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -496,6 +787,103 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
           </table>
         </div>
       </div>
+
+      {/* Edit Authority Account Modal */}
+      {editingAccount && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form
+            onSubmit={handleUpdateAccount}
+            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-lg"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-base font-bold text-[#072f5e]">
+                {tx(lang, `Edit Authority: ${editingAccount.username}`, `انتظامی اکاؤنٹ ترمیم: ${editingAccount.username}`)}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingAccount(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold mb-1">{tx(lang, 'Display Name', 'مکمل نام')}</label>
+                <input
+                  required
+                  value={editAccForm.displayName}
+                  onChange={(e) => setEditAccForm({ ...editAccForm, displayName: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 text-sm"
+                />
+              </div>
+              {editingAccount.role !== 'vendor' && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold mb-1">{tx(lang, 'Role', 'رول')}</label>
+                    <select
+                      value={editAccForm.role}
+                      onChange={(e) => setEditAccForm({ ...editAccForm, role: e.target.value as StaffAccountInfo['role'] })}
+                      className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2"
+                    >
+                      <option value="super_admin">{translateRole('super_admin', lang)}</option>
+                      <option value="admin">{translateRole('admin', lang)}</option>
+                      <option value="manager">{translateRole('manager', lang)}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold mb-1">{tx(lang, 'Branch', 'برانچ')}</label>
+                    <select
+                      value={editAccForm.branch}
+                      onChange={(e) => setEditAccForm({ ...editAccForm, branch: e.target.value })}
+                      className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2"
+                    >
+                      {tenant.branches.map((b) => <option key={b} value={b}>{b}</option>)}
+                    </select>
+                  </div>
+                </div>
+              )}
+              <div>
+                <label className="block font-semibold mb-1">
+                  {tx(lang, 'New Password (leave blank to keep unchanged)', 'نیا پاس ورڈ (تبدیل نہ کرنے کے لیے خالی چھوڑ دیں)')}
+                </label>
+                <input
+                  type="password"
+                  minLength={6}
+                  value={editAccForm.newPassword}
+                  onChange={(e) => setEditAccForm({ ...editAccForm, newPassword: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2"
+                />
+              </div>
+              {editingAccount.role !== 'vendor' && (
+                <label className="flex items-center gap-2 font-semibold text-[#072f5e]">
+                  <input
+                    type="checkbox"
+                    checked={editAccForm.active}
+                    onChange={(e) => setEditAccForm({ ...editAccForm, active: e.target.checked })}
+                  />
+                  <span>{tx(lang, 'Account Active', 'اکاؤنٹ فعال ہے')}</span>
+                </label>
+              )}
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingAccount(null)}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 cursor-pointer"
+              >
+                {tx(lang, 'Cancel', 'منسوخ کریں')}
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-[#0077d9] px-5 py-2 text-xs font-semibold text-white cursor-pointer"
+              >
+                {tx(lang, 'Save Changes', 'محفوظ کریں')}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

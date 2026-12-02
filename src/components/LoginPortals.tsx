@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Eye, EyeOff, Globe, Info, Mail, ShieldCheck, User, X } from 'lucide-react';
-import { TRANSLATIONS, type Language } from '../i18n/translations';
+import { TRANSLATIONS, tx, type Language } from '../i18n/translations';
 import type { AuthUser, BrandKey, TenantConfig } from '../types/erp';
 import { apiRequest, setStoredToken } from '../utils/api';
 import { TechnoEvidentLogo, WhiteLabelBrandLogo } from './BrandMark';
@@ -50,7 +50,7 @@ export const AuthorityLoginScreen: React.FC<LoginProps> = ({
       setStoredToken(res.token);
       onLoginSuccess(res.user, res.tenant);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to sign in.');
+      setError(err instanceof Error ? err.message : tx(lang, 'Unable to sign in.', 'لاگ ان نہیں ہو سکا۔'));
     } finally {
       setLoading(false);
     }
@@ -66,7 +66,7 @@ export const AuthorityLoginScreen: React.FC<LoginProps> = ({
       });
       setForgotStatus(res.message);
     } catch (err) {
-      setForgotStatus(err instanceof Error ? err.message : 'Could not log request.');
+      setForgotStatus(err instanceof Error ? err.message : tx(lang, 'Could not log request.', 'درخواست محفوظ نہیں ہو سکی۔'));
     }
   };
 
@@ -147,7 +147,7 @@ export const AuthorityLoginScreen: React.FC<LoginProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowPassword((p) => !p)}
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  aria-label={showPassword ? tx(lang, 'Hide password', 'پاس ورڈ چھپائیں') : tx(lang, 'Show password', 'پاس ورڈ دکھائیں')}
                   className="absolute inset-y-0 end-0 flex items-center px-3 text-slate-400 hover:text-[#072f5e] cursor-pointer"
                 >
                   {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -183,14 +183,14 @@ export const AuthorityLoginScreen: React.FC<LoginProps> = ({
               className="inline-flex items-center gap-1 font-semibold text-slate-500 hover:text-[#072f5e] cursor-pointer"
             >
               <Info className="h-3.5 w-3.5" />
-              <span>Portal Info</span>
+              <span>{tx(lang, 'Portal Info', 'پورٹل کی معلومات')}</span>
             </button>
           </div>
         </div>
 
         {/* Powered By + White-Label Logo Below Card */}
         <div className="mt-4 flex flex-col items-center gap-1 text-center">
-          <span className="text-[11px] font-medium text-slate-500">Powered By</span>
+          <span className="text-[11px] font-medium text-slate-500">{tx(lang, 'Powered By', 'پیشکش از')}</span>
           <WhiteLabelBrandLogo brand={brand} size="md" />
         </div>
       </main>
@@ -237,14 +237,14 @@ export const AuthorityLoginScreen: React.FC<LoginProps> = ({
         </div>
       )}
 
-      {/* Read-Only Portal Info Modal (No switcher, no demo passwords) */}
+      {/* Read-Only Portal Info Modal */}
       {showPortalInfo && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <div className="w-full max-w-sm rounded-xl border border-[#dce5f0] bg-white p-6 space-y-4 shadow-lg">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-[#2e9e6b]" />
-                <h3 className="text-sm font-bold text-[#072f5e]">Portal Information</h3>
+                <h3 className="text-sm font-bold text-[#072f5e]">{tx(lang, 'Portal Information', 'پورٹل کی تفصیلات')}</h3>
               </div>
               <button
                 type="button"
@@ -256,19 +256,23 @@ export const AuthorityLoginScreen: React.FC<LoginProps> = ({
             </div>
             <div className="space-y-2 text-xs text-slate-600">
               <div className="flex justify-between gap-2">
-                <span className="text-slate-400">Institution</span>
-                <span className="font-semibold text-[#072f5e] text-right">{institutionName}</span>
+                <span className="text-slate-400">{tx(lang, 'Institution', 'ادارہ')}</span>
+                <span className="font-semibold text-[#072f5e] text-end">{institutionName}</span>
               </div>
               <div className="flex justify-between gap-2">
-                <span className="text-slate-400">Subdomain</span>
+                <span className="text-slate-400">{t.subdomain}</span>
                 <span className="font-mono text-[#072f5e]">{subdomain}</span>
               </div>
               <div className="flex justify-between gap-2">
-                <span className="text-slate-400">Suite</span>
-                <span className="font-semibold text-[#0077d9]">{brand} StaffPay ERP</span>
+                <span className="text-slate-400">{tx(lang, 'Suite', 'پروڈکٹ سوٹ')}</span>
+                <span className="font-semibold text-[#0077d9]">{brand} {tx(lang, 'StaffPay ERP', 'اسٹاف پے ای آر پی')}</span>
               </div>
               <div className="border-t border-slate-100 pt-2 text-[11px] text-slate-500">
-                Protected by 5-attempt brute-force lockout (15 min) and 30-minute idle session auto-logout.
+                {tx(
+                  lang,
+                  'Protected by 5-attempt brute-force lockout (15 min) and 30-minute idle session auto-logout.',
+                  '5 غلط کوششوں پر 15 منٹ لاک آؤٹ اور 30 منٹ عدم فعالیت پر خودکار لاگ آؤٹ سیکیورٹی فعال ہے۔'
+                )}
               </div>
             </div>
           </div>
@@ -310,7 +314,7 @@ export const StaffLoginScreen: React.FC<LoginProps> = ({
       setStoredToken(res.token);
       onLoginSuccess(res.user, res.tenant);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to sign in.');
+      setError(err instanceof Error ? err.message : tx(lang, 'Unable to sign in.', 'لاگ ان نہیں ہو سکا۔'));
     } finally {
       setLoading(false);
     }
@@ -391,7 +395,7 @@ export const StaffLoginScreen: React.FC<LoginProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowPin((p) => !p)}
-                  aria-label={showPin ? 'Hide PIN' : 'Show PIN'}
+                  aria-label={showPin ? tx(lang, 'Hide PIN', 'پن چھپائیں') : tx(lang, 'Show PIN', 'پن دکھائیں')}
                   className="absolute inset-y-0 end-0 flex items-center px-3 text-slate-400 hover:text-[#072f5e] cursor-pointer"
                 >
                   {showPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -423,14 +427,14 @@ export const StaffLoginScreen: React.FC<LoginProps> = ({
               className="inline-flex items-center gap-1 font-semibold text-slate-500 hover:text-[#072f5e] cursor-pointer"
             >
               <Info className="h-3.5 w-3.5" />
-              <span>Portal Info</span>
+              <span>{tx(lang, 'Portal Info', 'پورٹل کی معلومات')}</span>
             </button>
           </div>
         </div>
 
         {/* Powered By + White-Label Logo Below Card */}
         <div className="mt-4 flex flex-col items-center gap-1 text-center">
-          <span className="text-[11px] font-medium text-slate-500">Powered By</span>
+          <span className="text-[11px] font-medium text-slate-500">{tx(lang, 'Powered By', 'پیشکش از')}</span>
           <WhiteLabelBrandLogo brand={brand} size="md" />
         </div>
       </main>
@@ -441,7 +445,7 @@ export const StaffLoginScreen: React.FC<LoginProps> = ({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <div className="w-full max-w-sm rounded-xl border border-[#dce5f0] bg-white p-6 space-y-4 shadow-lg">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="text-sm font-bold text-[#072f5e]">PIN / Mobile Recovery</h3>
+              <h3 className="text-sm font-bold text-[#072f5e]">{tx(lang, 'PIN / Mobile Recovery', 'پن / موبائل بحالی')}</h3>
               <button
                 type="button"
                 onClick={() => setShowForgotInfo(false)}
@@ -451,7 +455,11 @@ export const StaffLoginScreen: React.FC<LoginProps> = ({
               </button>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Please contact your HR Manager or Institution Office to verify your registered Mobile Number or reset your Self-Service Portal PIN.
+              {tx(
+                lang,
+                'Please contact your HR Manager or Institution Office to verify your registered Mobile Number or reset your Self-Service Portal PIN.',
+                'اپنا رجسٹرڈ موبائل نمبر تصدیق کرنے یا سیلف سروس پورٹل پن دوبارہ سیٹ کرنے کے لیے اپنے ایچ آر مینیجر یا ادارے کے دفتر سے رابطہ کریں۔'
+              )}
             </p>
           </div>
         </div>
@@ -463,7 +471,7 @@ export const StaffLoginScreen: React.FC<LoginProps> = ({
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-[#2e9e6b]" />
-                <h3 className="text-sm font-bold text-[#072f5e]">Portal Information</h3>
+                <h3 className="text-sm font-bold text-[#072f5e]">{tx(lang, 'Portal Information', 'پورٹل کی تفصیلات')}</h3>
               </div>
               <button
                 type="button"
@@ -475,16 +483,16 @@ export const StaffLoginScreen: React.FC<LoginProps> = ({
             </div>
             <div className="space-y-2 text-xs text-slate-600">
               <div className="flex justify-between gap-2">
-                <span className="text-slate-400">Institution</span>
-                <span className="font-semibold text-[#072f5e] text-right">{institutionName}</span>
+                <span className="text-slate-400">{tx(lang, 'Institution', 'ادارہ')}</span>
+                <span className="font-semibold text-[#072f5e] text-end">{institutionName}</span>
               </div>
               <div className="flex justify-between gap-2">
-                <span className="text-slate-400">Subdomain</span>
+                <span className="text-slate-400">{t.subdomain}</span>
                 <span className="font-mono text-[#072f5e]">{subdomain}</span>
               </div>
               <div className="flex justify-between gap-2">
-                <span className="text-slate-400">Portal</span>
-                <span className="font-semibold text-[#0077d9]">Employee & Teacher Self-Service</span>
+                <span className="text-slate-400">{tx(lang, 'Portal', 'پورٹل')}</span>
+                <span className="font-semibold text-[#0077d9]">{t.staffPortalTitle}</span>
               </div>
             </div>
           </div>

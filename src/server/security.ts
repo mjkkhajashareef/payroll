@@ -5,10 +5,12 @@ import type { AuthUser, PortalType } from '../types/erp';
 export const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
 export const LOCKOUT_MAX_ATTEMPTS = 5;
 export const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+export const SESSION_COOKIE_NAME = 'te_erp_session';
 
 export interface SessionRecord {
   token: string;
   user: AuthUser;
+  activeTenantId: string;
   createdAt: number;
   lastActivityAt: number;
   ipAddress: string;
@@ -45,6 +47,25 @@ export function getClientIp(req: Request): string {
     return fwd.split(',')[0].trim();
   }
   return req.socket?.remoteAddress || '127.0.0.1';
+}
+
+export function parseCookieHeader(header: string | undefined): Record<string, string> {
+  if (!header) return {};
+  const out: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
 }
 
 export function getLockoutStatus(portal: PortalType, identifier: string): {
@@ -115,6 +136,7 @@ export function createSession(user: AuthUser, ipAddress: string): SessionRecord 
   const session: SessionRecord = {
     token,
     user,
+    activeTenantId: user.tenantId || 'tenant-1',
     createdAt: now,
     lastActivityAt: now,
     ipAddress,
@@ -138,6 +160,15 @@ export function getSession(token: string | undefined): {
   }
   session.lastActivityAt = now;
   return { valid: true, session };
+}
+
+export function setSessionTenant(token: string | undefined, tenantId: string): void {
+  if (!token) return;
+  const session = sessions.get(token);
+  if (session) {
+    session.activeTenantId = tenantId;
+    session.user = { ...session.user, tenantId };
+  }
 }
 
 export function destroySession(token: string | undefined): void {
