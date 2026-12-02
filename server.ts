@@ -20,24 +20,33 @@ import {
   clearFailedAttempts,
   createSession,
   destroySession,
+  destroySessionsByUserId,
   getClientIp,
   getLockoutStatus,
   getSession,
   hashSecret,
   parseCookieHeader,
   recordFailedAttempt,
+  sanitizePlainText,
   setSessionTenant,
   unsanitizeCsvValue,
   verifySecret,
 } from './src/server/security';
 import { getPlanCapabilities } from './src/utils/planMatrix';
-import { calculateDistanceMeters, formatIstDateTime, parseCsvLine } from './src/utils/security';
+import {
+  calculateDistanceMeters,
+  formatIstDateTime,
+  parseCsvLine,
+  validateStrongPassword,
+} from './src/utils/security';
 import type {
   AttendanceRecord,
   AuthUser,
   BiometricDevice,
   BrandKey,
   Employee,
+  FeatureKey,
+  FeatureOverrides,
   LeaveRequest,
   OrganizationSummary,
   PayrollRun,
@@ -142,6 +151,46 @@ function requireAuthority(req: AuthedRequest, res: express.Response, next: expre
   next();
 }
 
+function requireOperationalRole(req: AuthedRequest, res: express.Response, next: express.NextFunction) {
+  if (!req.authUser || req.authUser.portal !== 'user') {
+    return res.status(403).json({ error: 'Authorities portal access required.' });
+  }
+  if (req.authUser.role === 'super_admin') {
+    return res.status(403).json({
+      error:
+        'Super Admin (Nazim) is restricted to organization governance & setup. Delegate daily operations to Admin or Manager accounts.',
+      code: 'GOVERNANCE_ROLE_ONLY',
+    });
+  }
+  next();
+}
+
+const VALID_FEATURE_KEYS: FeatureKey[] = [
+  'leaveManagement',
+  'attendanceCorrections',
+  'lateFineAndOvertime',
+  'taleemProCsv',
+  'biometricIntegration',
+  'indianStatutoryPayroll',
+  'gpsGeofencedSelfCheckIn',
+  'dailyWorkReports',
+  'whatsappAlerts',
+  'multiBranchSupport',
+  'fullSecurityAuditLog',
+];
+
+function sanitizeFeatureOverrides(raw: unknown): FeatureOverrides {
+  if (!raw || typeof raw !== 'object') return {};
+  const obj = raw as Record<string, unknown>;
+  const out: FeatureOverrides = {};
+  for (const k of VALID_FEATURE_KEYS) {
+    if (typeof obj[k] === 'boolean' && obj[k]) {
+      out[k] = true;
+    }
+  }
+  return out;
+}
+
 function buildOrgSummaries(db: ErpDatabase): OrganizationSummary[] {
   return db.tenants.map((t) => {
     const nazim = db.users.find(
@@ -158,6 +207,7 @@ function buildOrgSummaries(db: ErpDatabase): OrganizationSummary[] {
       licenseExpiry: t.licenseExpiry,
       licenseStatus: t.licenseStatus,
       branches: t.branches,
+      featureOverrides: t.featureOverrides || {},
       institutionAddress: t.institutionAddress,
       institutionPhone: t.institutionPhone,
       institutionEmail: t.institutionEmail,
@@ -279,6 +329,9 @@ async function startServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'geolocation=(self)');
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    }
     next();
   });
 
@@ -314,13 +367,15 @@ async function startServer() {
       return res.status(400).json({ error: 'Username and password are required.' });
     }
 
-    const lockout = getLockoutStatus('user', cleanUser);
-    if (lockout.locked) {
-      const mins = Math.ceil(lockout.remainingSeconds / 60);
+    const lockoutUser = getLockoutStatus('user', cleanUser);
+    const lockoutIp = getLockoutStatus('user', `ip:${ip}`);
+    if (lockoutUser.locked || lockoutIp.locked) {
+      const remSec = Math.max(lockoutUser.remainingSeconds, lockoutIp.remainingSeconds);
+      const mins = Math.ceil(remSec / 60);
       return res.status(429).json({
-        error: `Account temporarily locked due to 5 failed attempts. Try again in ${mins} minute(s).`,
+        error: `Account or IP temporarily locked due to 5 failed attempts. Try again in ${mins} minute(s).`,
         locked: true,
-        remainingSeconds: lockout.remainingSeconds,
+        remainingSeconds: remSec,
       });
     }
 
@@ -330,7 +385,10 @@ async function startServer() {
     );
 
     if (!found || !verifySecret(password, found.passwordHash)) {
-      const fail = recordFailedAttempt('user', cleanUser);
+      const failUser = recordFailedAttempt('user', cleanUser);
+      const failIp = recordFailedAttempt('user', `ip:${ip}`);
+      const isLocked = failUser.locked || failIp.locked;
+      const attemptsRem = Math.min(failUser.attemptsRemaining, failIp.attemptsRemaining);
       appendAuditLog(
         db,
         cleanUser,
@@ -338,19 +396,19 @@ async function startServer() {
         'LOGIN_FAILED',
         'Auth',
         ip,
-        fail.locked
-          ? `Brute-force lockout triggered (5 failed attempts) for authority user "${cleanUser}"`
-          : `Invalid password attempt for authority user "${cleanUser}" (${fail.attemptsRemaining} remaining)`,
-        fail.locked ? 'Critical' : 'Warning'
+        isLocked
+          ? `Brute-force 30-min lockout triggered (5 failed attempts) for authority user "${cleanUser}" / IP ${ip}`
+          : `Invalid password attempt for authority user "${cleanUser}" (${attemptsRem} remaining)`,
+        isLocked ? 'Critical' : 'Warning'
       );
       saveDb(db);
 
-      return res.status(fail.locked ? 429 : 401).json({
-        error: fail.locked
-          ? 'Too many failed login attempts. Account locked for 15 minutes.'
-          : `Invalid username or password. ${fail.attemptsRemaining} attempt(s) remaining before 15-minute lockout.`,
-        locked: fail.locked,
-        attemptsRemaining: fail.attemptsRemaining,
+      return res.status(isLocked ? 429 : 401).json({
+        error: isLocked
+          ? 'Too many failed login attempts. Account & IP locked for 30 minutes.'
+          : `Invalid username or password. ${attemptsRem} attempt(s) remaining before 30-minute lockout.`,
+        locked: isLocked,
+        attemptsRemaining: attemptsRem,
       });
     }
 
@@ -377,6 +435,7 @@ async function startServer() {
     }
 
     clearFailedAttempts('user', cleanUser);
+    clearFailedAttempts('user', `ip:${ip}`);
     found.lastLoginAt = new Date().toISOString();
 
     const authUser: AuthUser = {
@@ -422,13 +481,15 @@ async function startServer() {
       return res.status(400).json({ error: 'Employee ID and Mobile / PIN are required.' });
     }
 
-    const lockout = getLockoutStatus('login', cleanId);
-    if (lockout.locked) {
-      const mins = Math.ceil(lockout.remainingSeconds / 60);
+    const lockoutId = getLockoutStatus('login', cleanId);
+    const lockoutIp = getLockoutStatus('login', `ip:${ip}`);
+    if (lockoutId.locked || lockoutIp.locked) {
+      const remSec = Math.max(lockoutId.remainingSeconds, lockoutIp.remainingSeconds);
+      const mins = Math.ceil(remSec / 60);
       return res.status(429).json({
         error: `Self-service login locked for ${mins} minute(s) after 5 failed attempts.`,
         locked: true,
-        remainingSeconds: lockout.remainingSeconds,
+        remainingSeconds: remSec,
       });
     }
 
@@ -456,7 +517,10 @@ async function startServer() {
     const validCred = Boolean(emp && (phoneMatched || (effectivePin && effectivePin === cleanCred)));
 
     if (!emp || !validCred) {
-      const fail = recordFailedAttempt('login', cleanId);
+      const failId = recordFailedAttempt('login', cleanId);
+      const failIp = recordFailedAttempt('login', `ip:${ip}`);
+      const isLocked = failId.locked || failIp.locked;
+      const attemptsRem = Math.min(failId.attemptsRemaining, failIp.attemptsRemaining);
       appendAuditLog(
         db,
         cleanId,
@@ -464,17 +528,17 @@ async function startServer() {
         'STAFF_LOGIN_FAILED',
         'Auth',
         ip,
-        fail.locked
-          ? `Brute-force lockout triggered for Employee ID "${cleanId}"`
+        isLocked
+          ? `Brute-force 30-min lockout triggered for Employee ID "${cleanId}" / IP ${ip}`
           : `Failed self-service login for Employee ID "${cleanId}"`,
-        fail.locked ? 'Critical' : 'Warning'
+        isLocked ? 'Critical' : 'Warning'
       );
       saveDb(db);
-      return res.status(fail.locked ? 429 : 401).json({
-        error: fail.locked
-          ? 'Too many failed attempts. Self-service login locked for 15 minutes.'
-          : `Invalid Employee ID or Mobile/PIN. ${fail.attemptsRemaining} attempt(s) remaining.`,
-        locked: fail.locked,
+      return res.status(isLocked ? 429 : 401).json({
+        error: isLocked
+          ? 'Too many failed attempts. Self-service login & IP locked for 30 minutes.'
+          : `Invalid Employee ID or Mobile/PIN. ${attemptsRem} attempt(s) remaining.`,
+        locked: isLocked,
       });
     }
 
@@ -489,6 +553,7 @@ async function startServer() {
     }
 
     clearFailedAttempts('login', cleanId);
+    clearFailedAttempts('login', `ip:${ip}`);
 
     const authUser: AuthUser = {
       id: emp.id,
@@ -588,7 +653,7 @@ async function startServer() {
         licenseStatus: tenant.licenseStatus,
       });
     }
-    const caps = getPlanCapabilities(tenant.saasPlan);
+    const caps = getPlanCapabilities(tenant.saasPlan, tenant.featureOverrides);
 
     const tShifts = db.shifts.filter((s) => (s.tenantId || 'tenant-1') === tenantId);
     const tEmployees = db.employees.filter((e) => (e.tenantId || 'tenant-1') === tenantId);
@@ -672,6 +737,7 @@ async function startServer() {
       licenseExpiry?: string;
       licenseStatus?: TenantConfig['licenseStatus'];
       branches?: string[];
+      featureOverrides?: FeatureOverrides;
       institutionAddress?: string;
       institutionPhone?: string;
       institutionEmail?: string;
@@ -680,15 +746,19 @@ async function startServer() {
       nazimPassword?: string;
     };
 
-    const instName = (body.institutionName || '').trim();
+    const instName = sanitizePlainText(body.institutionName || '', 200);
     const subdomain = normalizeSubdomainHost(body.subdomain || '');
-    const nazimUser = (body.nazimUsername || '').trim();
+    const nazimUser = sanitizePlainText(body.nazimUsername || '', 80);
     const nazimPass = (body.nazimPassword || '').trim();
 
-    if (!instName || !subdomain || !nazimUser || nazimPass.length < 6) {
+    if (!instName || !subdomain || !nazimUser || !nazimPass) {
       return res.status(400).json({
-        error: 'Institution name, subdomain, Nazim username, and password (min 6 chars) are required.',
+        error: 'Institution name, subdomain, Nazim username, and strong password are required.',
       });
+    }
+    const pwCheck = validateStrongPassword(nazimPass);
+    if (!pwCheck.valid) {
+      return res.status(400).json({ error: pwCheck.error });
     }
     if (db.tenants.some((t) => t.subdomain.toLowerCase() === subdomain)) {
       return res.status(409).json({ error: 'Subdomain already registered to another organization.' });
@@ -700,7 +770,7 @@ async function startServer() {
     const orgId = `org-${crypto.randomUUID().slice(0, 6)}`;
     const branches =
       Array.isArray(body.branches) && body.branches.length > 0
-        ? body.branches.map((b) => b.trim()).filter(Boolean)
+        ? body.branches.map((b) => sanitizePlainText(b, 100)).filter(Boolean)
         : ['Main Campus'];
 
     const newTenant = createDefaultTenant({
@@ -712,9 +782,10 @@ async function startServer() {
       licenseExpiry: body.licenseExpiry || '2027-03-31',
       licenseStatus: body.licenseStatus || 'Active',
       branches,
-      institutionAddress: body.institutionAddress || '',
-      institutionPhone: body.institutionPhone || '',
-      institutionEmail: body.institutionEmail || `admin@${subdomain}`,
+      featureOverrides: sanitizeFeatureOverrides(body.featureOverrides),
+      institutionAddress: sanitizePlainText(body.institutionAddress || '', 400),
+      institutionPhone: sanitizePlainText(body.institutionPhone || '', 40),
+      institutionEmail: sanitizePlainText(body.institutionEmail || `admin@${subdomain}`, 120),
     });
 
     db.tenants.push(newTenant);
@@ -723,7 +794,7 @@ async function startServer() {
       id: `usr-${crypto.randomUUID().slice(0, 6)}`,
       tenantId: orgId,
       username: nazimUser,
-      displayName: (body.nazimDisplayName || `${instName} (Nazim)`).trim(),
+      displayName: sanitizePlainText(body.nazimDisplayName || `${instName} (Nazim)`, 150),
       role: 'super_admin',
       passwordHash: hashSecret(nazimPass).hash,
       issuedPassword: nazimPass,
@@ -775,8 +846,16 @@ async function startServer() {
       nazimPassword?: string;
     };
 
-    if (body.institutionName && body.institutionName.trim()) {
-      target.institutionName = body.institutionName.trim();
+    const nextPass = (body.nazimNewPassword || body.nazimPassword || '').trim();
+    if (nextPass.length > 0) {
+      const pwCheck = validateStrongPassword(nextPass);
+      if (!pwCheck.valid) {
+        return res.status(400).json({ error: pwCheck.error });
+      }
+    }
+
+    if (body.institutionName && sanitizePlainText(body.institutionName, 200)) {
+      target.institutionName = sanitizePlainText(body.institutionName, 200);
     }
     if (body.subdomain && body.subdomain.trim()) {
       const nextSub = normalizeSubdomainHost(body.subdomain);
@@ -789,14 +868,17 @@ async function startServer() {
     if (body.saasPlan) target.saasPlan = body.saasPlan;
     if (body.licenseExpiry) target.licenseExpiry = body.licenseExpiry;
     if (body.licenseStatus) target.licenseStatus = body.licenseStatus;
-    if (body.institutionAddress !== undefined) target.institutionAddress = body.institutionAddress;
-    if (body.institutionPhone !== undefined) target.institutionPhone = body.institutionPhone;
-    if (body.institutionEmail !== undefined) target.institutionEmail = body.institutionEmail;
+    if (body.institutionAddress !== undefined) target.institutionAddress = sanitizePlainText(body.institutionAddress, 400);
+    if (body.institutionPhone !== undefined) target.institutionPhone = sanitizePlainText(body.institutionPhone, 40);
+    if (body.institutionEmail !== undefined) target.institutionEmail = sanitizePlainText(body.institutionEmail, 120);
     if (Array.isArray(body.branches) && body.branches.length > 0) {
-      target.branches = body.branches.map((b) => b.trim()).filter(Boolean);
+      target.branches = body.branches.map((b) => sanitizePlainText(b, 100)).filter(Boolean);
     }
     if (body.leavePolicy) {
       target.leavePolicy = { ...defaultLeavePolicy(target.leavePolicy), ...body.leavePolicy };
+    }
+    if (body.featureOverrides !== undefined) {
+      target.featureOverrides = sanitizeFeatureOverrides(body.featureOverrides);
     }
     if (target.id === 'tenant-1') {
       db.tenant = target;
@@ -805,21 +887,21 @@ async function startServer() {
     const nazim = db.users.find(
       (u) => (u.tenantId || 'tenant-1') === target.id && u.role === 'super_admin'
     );
-    const nextPass = (body.nazimNewPassword || body.nazimPassword || '').trim();
     if (nazim) {
       if (body.nazimUsername && body.nazimUsername.trim()) {
-        const nextU = body.nazimUsername.trim();
+        const nextU = sanitizePlainText(body.nazimUsername, 80);
         if (db.users.some((u) => u.id !== nazim.id && u.username.toLowerCase() === nextU.toLowerCase())) {
           return res.status(409).json({ error: 'Nazim username already exists.' });
         }
         nazim.username = nextU;
       }
       if (body.nazimDisplayName && body.nazimDisplayName.trim()) {
-        nazim.displayName = body.nazimDisplayName.trim();
+        nazim.displayName = sanitizePlainText(body.nazimDisplayName, 150);
       }
-      if (nextPass.length >= 6) {
+      if (nextPass.length > 0) {
         nazim.passwordHash = hashSecret(nextPass).hash;
         nazim.issuedPassword = nextPass;
+        destroySessionsByUserId(nazim.id);
       }
     }
 
@@ -930,6 +1012,7 @@ async function startServer() {
       institutionPhone,
       institutionEmail,
       branches,
+      featureOverrides,
       nazimUsername,
       nazimDisplayName,
       nazimNewPassword,
@@ -940,6 +1023,14 @@ async function startServer() {
       nazimNewPassword?: string;
       nazimPassword?: string;
     };
+
+    const nextTenantPass = (nazimNewPassword || nazimPassword || '').trim();
+    if (nextTenantPass.length > 0) {
+      const pwCheck = validateStrongPassword(nextTenantPass);
+      if (!pwCheck.valid) {
+        return res.status(400).json({ error: pwCheck.error });
+      }
+    }
 
     const prevPlan = tenant.saasPlan;
     if (subdomain && subdomain.trim()) {
@@ -956,34 +1047,37 @@ async function startServer() {
     if (saasPlan) tenant.saasPlan = saasPlan as SaaSPlan;
     if (licenseExpiry) tenant.licenseExpiry = licenseExpiry;
     if (licenseStatus) tenant.licenseStatus = licenseStatus;
-    if (institutionName && institutionName.trim()) tenant.institutionName = institutionName.trim();
-    if (institutionAddress !== undefined) tenant.institutionAddress = institutionAddress;
-    if (institutionPhone !== undefined) tenant.institutionPhone = institutionPhone;
-    if (institutionEmail !== undefined) tenant.institutionEmail = institutionEmail;
+    if (institutionName && sanitizePlainText(institutionName, 200)) tenant.institutionName = sanitizePlainText(institutionName, 200);
+    if (institutionAddress !== undefined) tenant.institutionAddress = sanitizePlainText(institutionAddress, 400);
+    if (institutionPhone !== undefined) tenant.institutionPhone = sanitizePlainText(institutionPhone, 40);
+    if (institutionEmail !== undefined) tenant.institutionEmail = sanitizePlainText(institutionEmail, 120);
     if (Array.isArray(branches) && branches.length > 0) {
-      tenant.branches = branches.map((b) => b.trim()).filter(Boolean);
+      tenant.branches = branches.map((b) => sanitizePlainText(b, 100)).filter(Boolean);
+    }
+    if (featureOverrides !== undefined) {
+      tenant.featureOverrides = sanitizeFeatureOverrides(featureOverrides);
     }
     if (tenant.id === 'tenant-1') db.tenant = tenant;
 
     const nazim = db.users.find(
       (u) => (u.tenantId || 'tenant-1') === tenantId && u.role === 'super_admin'
     );
-    const nextTenantPass = (nazimNewPassword || nazimPassword || '').trim();
     if (nazim) {
       if (nazimUsername && nazimUsername.trim()) {
-        const nextU = nazimUsername.trim();
+        const nextU = sanitizePlainText(nazimUsername, 80);
         if (db.users.some((u) => u.id !== nazim.id && u.username.toLowerCase() === nextU.toLowerCase())) {
           return res.status(409).json({ error: 'Nazim username already exists.' });
         }
         nazim.username = nextU;
       }
-      if (nazimDisplayName && nazimDisplayName.trim()) nazim.displayName = nazimDisplayName.trim();
-      if (nextTenantPass.length >= 6) {
+      if (nazimDisplayName && nazimDisplayName.trim()) nazim.displayName = sanitizePlainText(nazimDisplayName, 150);
+      if (nextTenantPass.length > 0) {
         nazim.passwordHash = hashSecret(nextTenantPass).hash;
         nazim.issuedPassword = nextTenantPass;
+        destroySessionsByUserId(nazim.id);
       }
-    } else if (nazimUsername && nazimUsername.trim() && nextTenantPass.length >= 6) {
-      const nextU = nazimUsername.trim();
+    } else if (nazimUsername && nazimUsername.trim() && nextTenantPass.length > 0) {
+      const nextU = sanitizePlainText(nazimUsername, 80);
       if (db.users.some((u) => u.username.toLowerCase() === nextU.toLowerCase())) {
         return res.status(409).json({ error: 'Nazim username already exists.' });
       }
@@ -991,7 +1085,7 @@ async function startServer() {
         id: `usr-${crypto.randomUUID().slice(0, 6)}`,
         tenantId,
         username: nextU,
-        displayName: (nazimDisplayName || `${tenant.institutionName} (Nazim)`).trim(),
+        displayName: sanitizePlainText(nazimDisplayName || `${tenant.institutionName} (Nazim)`, 150),
         role: 'super_admin',
         passwordHash: hashSecret(nextTenantPass).hash,
         issuedPassword: nextTenantPass,
@@ -1012,7 +1106,7 @@ async function startServer() {
       tenantId
     );
     saveDb(db);
-    res.json({ tenant, capabilities: getPlanCapabilities(tenant.saasPlan) });
+    res.json({ tenant, capabilities: getPlanCapabilities(tenant.saasPlan, tenant.featureOverrides) });
   });
 
   // Super Admin (Nazim) / Vendor: Institution & Statutory Payroll Rules & Geofence
@@ -1026,21 +1120,33 @@ async function startServer() {
     const ip = getClientIp(req);
     const payload = req.body as Partial<TenantConfig>;
 
-    if (payload.institutionName) tenant.institutionName = payload.institutionName;
-    if (payload.institutionAddress !== undefined) tenant.institutionAddress = payload.institutionAddress;
-    if (payload.institutionPhone !== undefined) tenant.institutionPhone = payload.institutionPhone;
-    if (payload.institutionEmail !== undefined) tenant.institutionEmail = payload.institutionEmail;
+    if (payload.institutionName) tenant.institutionName = sanitizePlainText(payload.institutionName, 200);
+    if (payload.institutionAddress !== undefined) tenant.institutionAddress = sanitizePlainText(payload.institutionAddress, 400);
+    if (payload.institutionPhone !== undefined) tenant.institutionPhone = sanitizePlainText(payload.institutionPhone, 40);
+    if (payload.institutionEmail !== undefined) tenant.institutionEmail = sanitizePlainText(payload.institutionEmail, 120);
     if (payload.branches && Array.isArray(payload.branches)) {
-      tenant.branches = payload.branches.filter((b) => b.trim().length > 0);
+      const cleanBranches = payload.branches.map((b) => sanitizePlainText(b, 100)).filter(Boolean);
+      if (cleanBranches.length > 0) tenant.branches = cleanBranches;
     }
     if (payload.geofence) {
-      tenant.geofence = { ...tenant.geofence, ...payload.geofence };
+      tenant.geofence = {
+        ...tenant.geofence,
+        ...payload.geofence,
+        label: sanitizePlainText(payload.geofence.label ?? tenant.geofence.label, 150),
+      };
     }
     if (payload.payrollRules) {
       tenant.payrollRules = { ...tenant.payrollRules, ...payload.payrollRules };
     }
     if (payload.leavePolicy) {
-      tenant.leavePolicy = { ...defaultLeavePolicy(tenant.leavePolicy), ...payload.leavePolicy };
+      tenant.leavePolicy = {
+        ...defaultLeavePolicy(tenant.leavePolicy),
+        ...payload.leavePolicy,
+        policyNotes: sanitizePlainText(
+          payload.leavePolicy.policyNotes ?? tenant.leavePolicy?.policyNotes ?? '',
+          500
+        ),
+      };
     }
     if (typeof payload.whatsappEnabled === 'boolean') {
       tenant.whatsappEnabled = payload.whatsappEnabled;
@@ -1076,20 +1182,25 @@ async function startServer() {
     };
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
-    if (!username || !password || password.length < 6) {
-      return res.status(400).json({ error: 'Username and password (min 6 chars) required.' });
+    const cleanUser = sanitizePlainText(username, 80);
+    if (!cleanUser || !password) {
+      return res.status(400).json({ error: 'Username and strong password are required.' });
     }
-    if (db.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
+    const pwCheck = validateStrongPassword(password);
+    if (!pwCheck.valid) {
+      return res.status(400).json({ error: pwCheck.error });
+    }
+    if (db.users.some((u) => u.username.toLowerCase() === cleanUser.toLowerCase())) {
       return res.status(409).json({ error: 'Username already exists.' });
     }
     const newUser = {
       id: `usr-${crypto.randomUUID().slice(0, 6)}`,
       tenantId,
-      username: username.trim(),
-      displayName: (displayName || username).trim(),
+      username: cleanUser,
+      displayName: sanitizePlainText(displayName || cleanUser, 150),
       role: role === 'manager' ? ('manager' as const) : ('admin' as const),
       passwordHash: hashSecret(password).hash,
-      branch: branch || 'Main Campus',
+      branch: sanitizePlainText(branch || 'Main Campus', 100) || 'Main Campus',
       active: true,
     };
     db.users.push(newUser);
@@ -1134,14 +1245,24 @@ async function startServer() {
       role?: 'super_admin' | 'admin' | 'manager';
       branch?: string;
     };
+    const nextPw = (newPassword || '').trim();
+    if (nextPw.length > 0) {
+      const pwCheck = validateStrongPassword(nextPw);
+      if (!pwCheck.valid) {
+        return res.status(400).json({ error: pwCheck.error });
+      }
+    }
     if (typeof active === 'boolean') target.active = active;
-    if (displayName && displayName.trim()) target.displayName = displayName.trim();
-    if (branch && branch.trim()) target.branch = branch.trim();
+    if (displayName && sanitizePlainText(displayName, 150)) target.displayName = sanitizePlainText(displayName, 150);
+    if (branch && sanitizePlainText(branch, 100)) target.branch = sanitizePlainText(branch, 100);
     if (role && target.role !== 'super_admin' && (role === 'admin' || role === 'manager')) {
       target.role = role;
     }
-    if (newPassword && newPassword.trim().length >= 6) {
-      target.passwordHash = hashSecret(newPassword.trim()).hash;
+    if (nextPw.length > 0) {
+      target.passwordHash = hashSecret(nextPw).hash;
+    }
+    if (target.active === false || nextPw.length > 0) {
+      destroySessionsByUserId(target.id);
     }
     appendAuditLog(
       db,
@@ -1158,8 +1279,43 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  const handleDeleteStaffAccount = (req: AuthedRequest, res: express.Response) => {
+    if (req.authUser!.role !== 'vendor' && req.authUser!.role !== 'super_admin') {
+      return res.status(403).json({ error: 'Only Nazim or Supreme Admin can delete staff portal accounts.' });
+    }
+    if (req.params.id === req.authUser!.id) {
+      return res.status(400).json({ error: 'Cannot delete your own currently active account.' });
+    }
+    const db = getDb();
+    const tenantId = req.activeTenantId || 'tenant-1';
+    const target = db.users.find(
+      (u) => u.id === req.params.id && (u.tenantId || 'tenant-1') === tenantId
+    );
+    if (!target || target.role === 'vendor') {
+      return res.status(404).json({ error: 'Protected or non-existent staff account cannot be deleted.' });
+    }
+    db.users = db.users.filter((u) => u.id !== target.id);
+    destroySessionsByUserId(target.id);
+    appendAuditLog(
+      db,
+      req.authUser!.username,
+      req.authUser!.role,
+      'STAFF_ACCOUNT_DELETED',
+      'Settings',
+      getClientIp(req),
+      `Permanently deleted ${target.role} account "${target.username}"`,
+      'Critical',
+      tenantId
+    );
+    saveDb(db);
+    res.json({ ok: true });
+  };
+
+  app.delete('/api/staff-accounts/:id', requireAuth, requireAuthority, handleDeleteStaffAccount);
+  app.post('/api/staff-accounts/:id/delete', requireAuth, requireAuthority, handleDeleteStaffAccount);
+
   // Employees CRUD + TaleemPro CSV Import
-  app.post('/api/employees', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.post('/api/employees', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const tenant = getTenantById(db, tenantId);
@@ -1181,22 +1337,22 @@ async function startServer() {
       id: `emp-${crypto.randomUUID().slice(0, 6)}`,
       tenantId,
       employeeId: body.employeeId.trim().toUpperCase(),
-      name: body.name.trim(),
-      guardianName: (body.guardianName || '').trim(),
+      name: sanitizePlainText(body.name, 150),
+      guardianName: sanitizePlainText(body.guardianName || '', 150),
       gender: body.gender || 'Male',
-      phone: (body.phone || '').trim(),
-      email: (body.email || '').trim(),
-      department: (body.department || 'General').trim(),
-      designation: (body.designation || 'Staff').trim(),
-      branch: (body.branch || tenant.branches[0] || 'Main Campus').trim(),
+      phone: sanitizePlainText(body.phone || '', 30),
+      email: sanitizePlainText(body.email || '', 150),
+      department: sanitizePlainText(body.department || 'General', 100) || 'General',
+      designation: sanitizePlainText(body.designation || 'Staff', 120) || 'Staff',
+      branch: sanitizePlainText(body.branch || tenant.branches[0] || 'Main Campus', 100),
       shiftId: body.shiftId || tShifts[0]?.id || 'shift-morning',
       monthlySalary: Number(body.monthlySalary) || 20000,
-      biometricId: (body.biometricId || '').trim(),
-      bankName: (body.bankName || '').trim(),
-      accountNo: (body.accountNo || '').trim(),
-      ifsc: (body.ifsc || '').trim().toUpperCase(),
-      pan: (body.pan || '').trim().toUpperCase(),
-      uan: (body.uan || '').trim(),
+      biometricId: sanitizePlainText(body.biometricId || '', 50),
+      bankName: sanitizePlainText(body.bankName || '', 120),
+      accountNo: sanitizePlainText(body.accountNo || '', 60),
+      ifsc: sanitizePlainText(body.ifsc || '', 20).toUpperCase(),
+      pan: sanitizePlainText(body.pan || '', 20).toUpperCase(),
+      uan: sanitizePlainText(body.uan || '', 30),
       academicYear: body.academicYear || '2026-2027',
       status: body.status || 'Active',
       joinedDate: body.joinedDate || formatIstDateTime().date,
@@ -1221,7 +1377,7 @@ async function startServer() {
     res.json(emp);
   });
 
-  app.put('/api/employees/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.put('/api/employees/:id', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const idx = db.employees.findIndex(
@@ -1232,22 +1388,22 @@ async function startServer() {
     const body = req.body as Partial<Employee>;
     db.employees[idx] = {
       ...existing,
-      name: body.name !== undefined ? String(body.name).trim() : existing.name,
-      guardianName: body.guardianName !== undefined ? String(body.guardianName).trim() : existing.guardianName,
+      name: body.name !== undefined ? sanitizePlainText(body.name, 150) : existing.name,
+      guardianName: body.guardianName !== undefined ? sanitizePlainText(body.guardianName, 150) : existing.guardianName,
       gender: body.gender || existing.gender,
-      phone: body.phone !== undefined ? String(body.phone).trim() : existing.phone,
-      email: body.email !== undefined ? String(body.email).trim() : existing.email,
-      department: body.department !== undefined ? String(body.department).trim() : existing.department,
-      designation: body.designation !== undefined ? String(body.designation).trim() : existing.designation,
-      branch: body.branch !== undefined ? String(body.branch).trim() : existing.branch,
+      phone: body.phone !== undefined ? sanitizePlainText(body.phone, 30) : existing.phone,
+      email: body.email !== undefined ? sanitizePlainText(body.email, 150) : existing.email,
+      department: body.department !== undefined ? sanitizePlainText(body.department, 100) : existing.department,
+      designation: body.designation !== undefined ? sanitizePlainText(body.designation, 120) : existing.designation,
+      branch: body.branch !== undefined ? sanitizePlainText(body.branch, 100) : existing.branch,
       shiftId: body.shiftId !== undefined ? body.shiftId : existing.shiftId,
       monthlySalary: body.monthlySalary !== undefined ? Number(body.monthlySalary) : existing.monthlySalary,
-      biometricId: body.biometricId !== undefined ? String(body.biometricId).trim() : existing.biometricId,
-      bankName: body.bankName !== undefined ? String(body.bankName).trim() : existing.bankName,
-      accountNo: body.accountNo !== undefined ? String(body.accountNo).trim() : existing.accountNo,
-      ifsc: body.ifsc !== undefined ? String(body.ifsc).trim().toUpperCase() : existing.ifsc,
-      pan: body.pan !== undefined ? String(body.pan).trim().toUpperCase() : existing.pan,
-      uan: body.uan !== undefined ? String(body.uan).trim() : existing.uan,
+      biometricId: body.biometricId !== undefined ? sanitizePlainText(body.biometricId, 50) : existing.biometricId,
+      bankName: body.bankName !== undefined ? sanitizePlainText(body.bankName, 120) : existing.bankName,
+      accountNo: body.accountNo !== undefined ? sanitizePlainText(body.accountNo, 60) : existing.accountNo,
+      ifsc: body.ifsc !== undefined ? sanitizePlainText(body.ifsc, 20).toUpperCase() : existing.ifsc,
+      pan: body.pan !== undefined ? sanitizePlainText(body.pan, 20).toUpperCase() : existing.pan,
+      uan: body.uan !== undefined ? sanitizePlainText(body.uan, 30) : existing.uan,
       academicYear: body.academicYear !== undefined ? String(body.academicYear).trim() : existing.academicYear,
       status: body.status === 'Inactive' ? 'Inactive' : body.status === 'Active' ? 'Active' : existing.status,
       portalPin:
@@ -1272,7 +1428,7 @@ async function startServer() {
     res.json(db.employees[idx]);
   });
 
-  app.delete('/api/employees/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.delete('/api/employees/:id', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const emp = db.employees.find(
@@ -1296,11 +1452,11 @@ async function startServer() {
   });
 
   // TaleemPro CSV Bulk Importer (Standard+)
-  app.post('/api/employees/import-csv', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.post('/api/employees/import-csv', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const tenant = getTenantById(db, tenantId);
-    const caps = getPlanCapabilities(tenant.saasPlan);
+    const caps = getPlanCapabilities(tenant.saasPlan, tenant.featureOverrides);
     if (!caps.taleemProCsv) {
       return res.status(403).json({ error: 'TaleemPro CSV Import requires Standard Plan or higher.' });
     }
@@ -1497,7 +1653,7 @@ async function startServer() {
   });
 
   // Attendance: Manual entry
-  app.post('/api/attendance/manual', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.post('/api/attendance/manual', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const tenant = getTenantById(db, tenantId);
@@ -1561,11 +1717,11 @@ async function startServer() {
   });
 
   // Attendance Corrections with Audit Log (Standard+)
-  app.post('/api/attendance/correction', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.post('/api/attendance/correction', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const tenant = getTenantById(db, tenantId);
-    const caps = getPlanCapabilities(tenant.saasPlan);
+    const caps = getPlanCapabilities(tenant.saasPlan, tenant.featureOverrides);
     if (!caps.attendanceCorrections) {
       return res.status(403).json({ error: 'Attendance corrections require Standard Plan or higher.' });
     }
@@ -1575,11 +1731,12 @@ async function startServer() {
       newSignOut: string | null;
       reason: string;
     };
+    const cleanReason = sanitizePlainText(reason, 400);
     const att = db.attendance.find(
       (a) => a.id === attendanceId && (a.tenantId || 'tenant-1') === tenantId
     );
     if (!att) return res.status(404).json({ error: 'Attendance record not found.' });
-    if (!reason || reason.trim().length < 3) {
+    if (!cleanReason || cleanReason.length < 3) {
       return res.status(400).json({ error: 'Correction reason is required for audit compliance.' });
     }
 
@@ -1603,7 +1760,7 @@ async function startServer() {
       oldSignOut: att.signOut,
       newSignIn,
       newSignOut,
-      reason: reason.trim(),
+      reason: cleanReason,
       correctedBy: req.authUser!.username,
       correctedAt: new Date().toISOString(),
     };
@@ -1623,7 +1780,7 @@ async function startServer() {
       'ATTENDANCE_CORRECTED',
       'Attendance',
       getClientIp(req),
-      `Corrected ${att.employeeId} (${att.date}): ${correction.oldSignIn || '--'}-${correction.oldSignOut || '--'} -> ${newSignIn || '--'}-${newSignOut || '--'} | Reason: ${reason}`,
+      `Corrected ${att.employeeId} (${att.date}): ${correction.oldSignIn || '--'}-${correction.oldSignOut || '--'} -> ${newSignIn || '--'}-${newSignOut || '--'} | Reason: ${cleanReason}`,
       'Warning',
       tenantId
     );
@@ -1636,7 +1793,7 @@ async function startServer() {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const tenant = getTenantById(db, tenantId);
-    const caps = getPlanCapabilities(tenant.saasPlan);
+    const caps = getPlanCapabilities(tenant.saasPlan, tenant.featureOverrides);
     if (!caps.gpsGeofencedSelfCheckIn) {
       return res.status(403).json({ error: 'GPS Geofenced Self Check-In requires Premium Plan.' });
     }
@@ -1774,10 +1931,16 @@ async function startServer() {
 
   // Leave Requests (Standard+)
   app.post('/api/leaves', requireAuth, (req: AuthedRequest, res) => {
+    if (req.authUser!.portal === 'user' && req.authUser!.role === 'super_admin') {
+      return res.status(403).json({
+        error: 'Super Admin (Nazim) is restricted to organization governance & setup. Delegate daily operations to Admin or Manager accounts.',
+        code: 'GOVERNANCE_ROLE_ONLY',
+      });
+    }
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const tenant = getTenantById(db, tenantId);
-    const caps = getPlanCapabilities(tenant.saasPlan);
+    const caps = getPlanCapabilities(tenant.saasPlan, tenant.featureOverrides);
     if (!caps.leaveManagement) {
       return res.status(403).json({ error: 'Leave Management requires Standard Plan or higher.' });
     }
@@ -1818,7 +1981,7 @@ async function startServer() {
       fromDate,
       toDate,
       days,
-      reason: (reason || '').trim(),
+      reason: sanitizePlainText(reason || '', 500),
       status,
       appliedAt: new Date().toISOString(),
       reviewedBy: status === 'Approved' ? req.authUser!.username : undefined,
@@ -1843,7 +2006,7 @@ async function startServer() {
     res.json(reqObj);
   });
 
-  app.put('/api/leaves/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.put('/api/leaves/:id', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const lv = db.leaves.find(
@@ -1879,7 +2042,7 @@ async function startServer() {
     res.json(lv);
   });
 
-  app.delete('/api/leaves/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.delete('/api/leaves/:id', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const lv = db.leaves.find(
@@ -1904,10 +2067,16 @@ async function startServer() {
 
   // Daily Work Reports (Premium)
   app.post('/api/work-reports', requireAuth, (req: AuthedRequest, res) => {
+    if (req.authUser!.portal === 'user' && req.authUser!.role === 'super_admin') {
+      return res.status(403).json({
+        error: 'Super Admin (Nazim) is restricted to organization governance & setup. Delegate daily operations to Admin or Manager accounts.',
+        code: 'GOVERNANCE_ROLE_ONLY',
+      });
+    }
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const tenant = getTenantById(db, tenantId);
-    const caps = getPlanCapabilities(tenant.saasPlan);
+    const caps = getPlanCapabilities(tenant.saasPlan, tenant.featureOverrides);
     if (!caps.dailyWorkReports) {
       return res.status(403).json({ error: 'Daily Work Reports require Premium Plan.' });
     }
@@ -1925,8 +2094,8 @@ async function startServer() {
       employeeName: emp.name,
       department: emp.department,
       date: date || formatIstDateTime().date,
-      summary: (summary || '').trim(),
-      tasksCompleted: (tasksCompleted || '').trim(),
+      summary: sanitizePlainText(summary || '', 1000),
+      tasksCompleted: sanitizePlainText(tasksCompleted || '', 1000),
       hoursSpent: Number(hoursSpent || 7),
       submittedAt: new Date().toISOString(),
     };
@@ -1936,11 +2105,11 @@ async function startServer() {
   });
 
   // Biometric Devices & Mapping (Advance+)
-  app.post('/api/biometric/devices', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.post('/api/biometric/devices', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const tenant = getTenantById(db, tenantId);
-    const caps = getPlanCapabilities(tenant.saasPlan);
+    const caps = getPlanCapabilities(tenant.saasPlan, tenant.featureOverrides);
     if (!caps.biometricIntegration) {
       return res.status(403).json({ error: 'Biometric Integration requires Advance Plan or higher.' });
     }
@@ -1951,12 +2120,12 @@ async function startServer() {
     const dev: BiometricDevice & { tenantId?: string } = {
       id: `dev-${crypto.randomUUID().slice(0, 6)}`,
       tenantId,
-      deviceName: body.deviceName.trim(),
-      serialNumber: body.serialNumber.trim().toUpperCase(),
+      deviceName: sanitizePlainText(body.deviceName, 150),
+      serialNumber: sanitizePlainText(body.serialNumber, 80).toUpperCase(),
       brand: body.brand || 'eSSL',
-      model: (body.model || 'Cloud Terminal').trim(),
-      branch: body.branch || tenant.branches[0] || 'Main Campus',
-      location: (body.location || 'Main Entrance').trim(),
+      model: sanitizePlainText(body.model || 'Cloud Terminal', 80),
+      branch: sanitizePlainText(body.branch || tenant.branches[0] || 'Main Campus', 100),
+      location: sanitizePlainText(body.location || 'Main Entrance', 120),
       pushToken: `te_bio_${crypto.randomBytes(6).toString('hex')}`,
       lastSyncAt: null,
       status: 'Online',
@@ -1978,7 +2147,7 @@ async function startServer() {
     res.json(dev);
   });
 
-  app.put('/api/biometric/devices/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.put('/api/biometric/devices/:id', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const idx = db.devices.findIndex(
@@ -1987,16 +2156,24 @@ async function startServer() {
     if (idx === -1) return res.status(404).json({ error: 'Biometric device not found.' });
     const cur = db.devices[idx];
     const body = req.body as Partial<BiometricDevice>;
+    const nextStatus =
+      body.status === 'Disabled'
+        ? 'Disabled'
+        : body.status === 'Offline'
+          ? 'Offline'
+          : body.status === 'Online'
+            ? 'Online'
+            : cur.status;
     db.devices[idx] = {
       ...cur,
-      deviceName: body.deviceName !== undefined ? String(body.deviceName).trim() : cur.deviceName,
+      deviceName: body.deviceName !== undefined ? sanitizePlainText(body.deviceName, 150) : cur.deviceName,
       serialNumber:
-        body.serialNumber !== undefined ? String(body.serialNumber).trim().toUpperCase() : cur.serialNumber,
+        body.serialNumber !== undefined ? sanitizePlainText(body.serialNumber, 80).toUpperCase() : cur.serialNumber,
       brand: body.brand || cur.brand,
-      model: body.model !== undefined ? String(body.model).trim() : cur.model,
-      branch: body.branch !== undefined ? body.branch : cur.branch,
-      location: body.location !== undefined ? String(body.location).trim() : cur.location,
-      status: body.status === 'Offline' ? 'Offline' : body.status === 'Online' ? 'Online' : cur.status,
+      model: body.model !== undefined ? sanitizePlainText(body.model, 80) : cur.model,
+      branch: body.branch !== undefined ? sanitizePlainText(body.branch, 100) : cur.branch,
+      location: body.location !== undefined ? sanitizePlainText(body.location, 120) : cur.location,
+      status: nextStatus,
       id: cur.id,
       tenantId,
     };
@@ -2007,15 +2184,15 @@ async function startServer() {
       'BIOMETRIC_DEVICE_UPDATED',
       'Biometric',
       getClientIp(req),
-      `Updated biometric device ${db.devices[idx].deviceName} (${db.devices[idx].serialNumber})`,
-      'Info',
+      `Updated biometric device ${db.devices[idx].deviceName} (${db.devices[idx].serialNumber}, status=${nextStatus})`,
+      nextStatus === 'Disabled' ? 'Warning' : 'Info',
       tenantId
     );
     saveDb(db);
     res.json(db.devices[idx]);
   });
 
-  app.delete('/api/biometric/devices/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.delete('/api/biometric/devices/:id', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     db.devices = db.devices.filter(
@@ -2025,7 +2202,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/biometric/map-employee', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.post('/api/biometric/map-employee', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const { employeeId, biometricId } = req.body as { employeeId: string; biometricId: string };
@@ -2033,7 +2210,7 @@ async function startServer() {
       (e) => (e.tenantId || 'tenant-1') === tenantId && e.employeeId === employeeId
     );
     if (!emp) return res.status(404).json({ error: 'Employee not found.' });
-    emp.biometricId = (biometricId || '').trim();
+    emp.biometricId = sanitizePlainText(biometricId || '', 50);
     appendAuditLog(
       db,
       req.authUser!.username,
@@ -2050,16 +2227,28 @@ async function startServer() {
   });
 
   // Method A: Universal Punch Log Importer (.csv, .txt, .dat)
-  app.post('/api/biometric/import', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.post('/api/biometric/import', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const tenant = getTenantById(db, tenantId);
-    const caps = getPlanCapabilities(tenant.saasPlan);
+    const caps = getPlanCapabilities(tenant.saasPlan, tenant.featureOverrides);
     if (!caps.biometricIntegration) {
       return res.status(403).json({ error: 'Biometric Punch Log Importer requires Advance Plan or higher.' });
     }
     const { rawLogText, deviceSerial } = req.body as { rawLogText?: string; deviceSerial?: string };
     if (!rawLogText) return res.status(400).json({ error: 'No punch log data provided.' });
+
+    const matchedDev = deviceSerial
+      ? db.devices.find(
+          (d) => (d.tenantId || 'tenant-1') === tenantId && d.serialNumber === deviceSerial
+        )
+      : undefined;
+    if (matchedDev && (matchedDev.status === 'Disabled' || matchedDev.status === 'Offline')) {
+      return res.status(403).json({
+        error: `Biometric device ${matchedDev.serialNumber} is currently ${matchedDev.status}. Activate the device before importing punches.`,
+        code: 'DEVICE_DISABLED',
+      });
+    }
 
     const punches = parseUniversalPunchLines(rawLogText);
     if (punches.length === 0) {
@@ -2131,15 +2320,9 @@ async function startServer() {
       matchedRecords++;
     }
 
-    if (deviceSerial) {
-      const dev = db.devices.find(
-        (d) => (d.tenantId || 'tenant-1') === tenantId && d.serialNumber === deviceSerial
-      );
-      if (dev) {
-        dev.lastSyncAt = new Date().toISOString();
-        dev.totalPunchesSynced += punches.length;
-        dev.status = 'Online';
-      }
+    if (matchedDev) {
+      matchedDev.lastSyncAt = new Date().toISOString();
+      matchedDev.totalPunchesSynced += punches.length;
     }
 
     appendAuditLog(
@@ -2183,6 +2366,13 @@ async function startServer() {
       return res.status(401).json({ error: 'Invalid Biometric Device Serial or Push Token.' });
     }
 
+    if (device.status === 'Disabled' || device.status === 'Offline') {
+      return res.status(403).json({
+        error: `Biometric device ${device.serialNumber} is ${device.status}. Incoming punches are blocked until reactivated.`,
+        code: 'DEVICE_DISABLED',
+      });
+    }
+
     const tenantId = device.tenantId || 'tenant-1';
     const tenant = getTenantById(db, tenantId);
     if (tenant.licenseStatus === 'On Hold' || tenant.licenseStatus === 'Suspended') {
@@ -2191,7 +2381,7 @@ async function startServer() {
         code: 'SUBSCRIPTION_HOLD',
       });
     }
-    const caps = getPlanCapabilities(tenant.saasPlan);
+    const caps = getPlanCapabilities(tenant.saasPlan, tenant.featureOverrides);
     if (!caps.biometricIntegration) {
       return res.status(403).json({ error: 'Biometric Cloud Push API requires Advance Plan or higher.' });
     }
@@ -2274,7 +2464,6 @@ async function startServer() {
     }
 
     device.lastSyncAt = new Date().toISOString();
-    device.status = 'Online';
     device.totalPunchesSynced += 1;
 
     appendAuditLog(
@@ -2293,7 +2482,7 @@ async function startServer() {
   });
 
   // Payroll Calculation & Workflow
-  app.post('/api/payroll/generate', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.post('/api/payroll/generate', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const tenant = getTenantById(db, tenantId);
@@ -2341,7 +2530,7 @@ async function startServer() {
     res.json(run);
   });
 
-  app.put('/api/payroll/:id/item', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.put('/api/payroll/:id/item', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const run = db.payrollRuns.find(
@@ -2379,7 +2568,7 @@ async function startServer() {
     res.json(run);
   });
 
-  app.put('/api/payroll/:id/status', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  app.put('/api/payroll/:id/status', requireAuth, requireOperationalRole, (req: AuthedRequest, res) => {
     const db = getDb();
     const tenantId = req.activeTenantId || 'tenant-1';
     const run = db.payrollRuns.find(

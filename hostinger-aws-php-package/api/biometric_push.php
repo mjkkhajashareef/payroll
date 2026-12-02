@@ -58,12 +58,24 @@ if (!$tenant) {
     json_response(['error' => 'Organization not found for device.'], 404);
 }
 
-$licStatus = (string)($tenant['license_status'] ?? 'Active');
+$meta = parse_tenant_branches_meta($tenant);
+$rawLicStatus = (string)($tenant['license_status'] ?? 'Active');
+$licStatus = ($rawLicStatus === 'Suspended' && !empty($meta['billingHold'])) ? 'On Hold' : $rawLicStatus;
 if (in_array($licStatus, ['On Hold', 'Suspended'], true)) {
     json_response(['error' => "Organization subscription is {$licStatus}.", 'code' => 'SUBSCRIPTION_HOLD'], 403);
 }
-if (plan_rank((string)($tenant['saas_plan'] ?? 'Basic')) < 3) {
-    json_response(['error' => 'Biometric Cloud Push requires Advance or Premium Plan.'], 403);
+$isDeviceDisabled = in_array((string)($device['status'] ?? 'Online'), ['Disabled', 'Offline'], true)
+    || in_array((string)($device['id'] ?? ''), $meta['disabledDeviceIds'], true);
+if ($isDeviceDisabled) {
+    write_audit_log((string)$device['serial_number'], 'biometric_device', 'BIOMETRIC_PUSH_BLOCKED', 'Biometric', "Blocked cloud push from disabled/offline device {$device['serial_number']} (BioID {$bioId})", 'Warning');
+    json_response([
+        'error' => "Biometric device {$device['serial_number']} is currently disabled/offline. Incoming punches are blocked.",
+        'code' => 'DEVICE_DISABLED',
+    ], 403);
+}
+$caps = build_capabilities((string)($tenant['saas_plan'] ?? 'Basic'), $meta['featureOverrides']);
+if (empty($caps['biometricIntegration'])) {
+    json_response(['error' => 'Biometric Cloud Push requires Advance Plan or a Custom Biometric Add-On.'], 403);
 }
 
 $empStmt = $pdo->prepare('SELECT * FROM employees WHERE tenant_id = ? AND biometric_id = ? AND status = "Active" LIMIT 1');
@@ -137,7 +149,7 @@ if ($existing) {
     $ins->execute([$attId, $tenantId, $emp['employee_id'], $attDate, $emp['shift_id'], $signIn, $breakMins, $lateMinutes, $status, $device['serial_number'], json_encode($punches)]);
 }
 
-$pdo->prepare('UPDATE biometric_devices SET last_sync_at = UTC_TIMESTAMP(), status = "Online", total_punches_synced = total_punches_synced + 1 WHERE id = ?')->execute([$device['id']]);
+$pdo->prepare('UPDATE biometric_devices SET last_sync_at = UTC_TIMESTAMP(), total_punches_synced = total_punches_synced + 1 WHERE id = ?')->execute([$device['id']]);
 write_audit_log((string)$device['serial_number'], 'biometric_device', 'BIOMETRIC_CLOUD_PUSH', 'Biometric', "Live punch for {$emp['employee_id']} at {$attDate} {$punchHHMM}", 'Info');
 
 $attRecord = [

@@ -8,6 +8,7 @@ import {
   Link2,
   Play,
   Plus,
+  Power,
   Radio,
   Trash2,
   X,
@@ -200,6 +201,35 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
       setModalError(
         err instanceof Error ? err.message : tx(lang, 'Failed to update device.', 'مشین اپ ڈیٹ نہیں ہو سکی۔')
       );
+    }
+  };
+
+  const handleToggleDeviceStatus = async (dev: BiometricDevice) => {
+    setNotice(null);
+    const nextStatus: BiometricDevice['status'] = dev.status === 'Disabled' ? 'Online' : 'Disabled';
+    try {
+      await apiRequest(`/api/biometric/devices/${dev.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      setNotice({
+        type: 'ok',
+        text: tx(
+          lang,
+          nextStatus === 'Disabled'
+            ? `Device "${dev.deviceName}" deactivated. Incoming punches will be blocked.`
+            : `Device "${dev.deviceName}" reactivated (Online).`,
+          nextStatus === 'Disabled'
+            ? `مشین "${dev.deviceName}" غیر فعال کر دی گئی۔ اب اس سے آنے والے پنچ بلاک ہوں گے۔`
+            : `مشین "${dev.deviceName}" دوبارہ فعال (آن لائن) کر دی گئی۔`
+        ),
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : tx(lang, 'Could not change device status.', 'مشین کی کیفیت تبدیل نہیں ہو سکی۔'),
+      });
     }
   };
 
@@ -567,7 +597,11 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                     <td className="px-4 py-3">
                       <span
                         className={`inline-flex items-center gap-1 font-semibold ${
-                          dev.status === 'Online' ? 'text-[#2e9e6b]' : 'text-amber-600'
+                          dev.status === 'Online'
+                            ? 'text-[#2e9e6b]'
+                            : dev.status === 'Disabled'
+                            ? 'text-red-600'
+                            : 'text-amber-600'
                         }`}
                       >
                         <Radio className="h-3.5 w-3.5" />
@@ -576,6 +610,27 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                     </td>
                     <td className="px-4 py-3 text-end">
                       <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleDeviceStatus(dev)}
+                          className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold cursor-pointer ${
+                            dev.status === 'Disabled'
+                              ? 'bg-emerald-50 text-[#2e9e6b] hover:bg-emerald-100'
+                              : 'bg-amber-50 text-amber-700 hover:bg-amber-100'
+                          }`}
+                          title={
+                            dev.status === 'Disabled'
+                              ? tx(lang, 'Activate Device', 'مشین فعال کریں')
+                              : tx(lang, 'Deactivate Device', 'مشین غیر فعال کریں')
+                          }
+                        >
+                          <Power className="h-3 w-3" />
+                          <span>
+                            {dev.status === 'Disabled'
+                              ? tx(lang, 'Activate', 'فعال کریں')
+                              : tx(lang, 'Deactivate', 'معطل کریں')}
+                          </span>
+                        </button>
                         <button
                           type="button"
                           onClick={() => openEditDevice(dev)}
@@ -983,6 +1038,7 @@ export const BiometricModule: React.FC<BiometricModuleProps> = ({
                 >
                   <option value="Online">{translateStatus('Online', lang)}</option>
                   <option value="Offline">{translateStatus('Offline', lang)}</option>
+                  <option value="Disabled">{translateStatus('Disabled', lang)}</option>
                 </select>
               </div>
             </div>

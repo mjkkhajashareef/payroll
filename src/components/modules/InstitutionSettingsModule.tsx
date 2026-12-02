@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Building2, CalendarCheck, Edit3, MapPin, Save, Shield, UserPlus, X } from 'lucide-react';
+import { Building2, CalendarCheck, Edit3, MapPin, Save, Shield, Trash2, UserPlus, X } from 'lucide-react';
 import { translateRole, translateStatus, tx, type Language } from '../../i18n/translations';
 import type { StaffAccountInfo, TenantConfig } from '../../types/erp';
 import { apiRequest } from '../../utils/api';
+import { validateStrongPassword } from '../../utils/security';
 
 interface InstitutionSettingsModuleProps {
   tenant: TenantConfig;
   staffAccounts: StaffAccountInfo[];
+  currentUserId?: string;
   lang: Language;
   onRefresh: () => Promise<void>;
 }
@@ -14,6 +16,7 @@ interface InstitutionSettingsModuleProps {
 export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps> = ({
   tenant,
   staffAccounts,
+  currentUserId,
   lang,
   onRefresh,
 }) => {
@@ -73,6 +76,7 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
   const [newPassword, setNewPassword] = useState('');
 
   // Edit authority account modal
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [editingAccount, setEditingAccount] = useState<StaffAccountInfo | null>(null);
   const [editAccForm, setEditAccForm] = useState({
     displayName: '',
@@ -138,6 +142,14 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
   const handleCreateAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     setNotice(null);
+    const pwCheck = validateStrongPassword(newPassword);
+    if (!pwCheck.valid) {
+      setNotice({
+        type: 'error',
+        text: pwCheck.error || tx(lang, 'Weak password.', 'پاس ورڈ مضبوط نہیں ہے۔'),
+      });
+      return;
+    }
     try {
       await apiRequest('/api/staff-accounts', {
         method: 'POST',
@@ -186,6 +198,13 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
     if (!editingAccount) return;
     setNotice(null);
     setModalError(null);
+    if (editAccForm.newPassword) {
+      const pwCheck = validateStrongPassword(editAccForm.newPassword);
+      if (!pwCheck.valid) {
+        setModalError(pwCheck.error || tx(lang, 'Weak password.', 'پاس ورڈ مضبوط نہیں ہے۔'));
+        return;
+      }
+    }
     try {
       await apiRequest(`/api/staff-accounts/${editingAccount.id}`, {
         method: 'PUT',
@@ -224,6 +243,30 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
       setNotice({
         type: 'error',
         text: err instanceof Error ? err.message : tx(lang, 'Status update failed.', 'تبدیلی ناکام رہی۔'),
+      });
+    }
+  };
+
+  const handleDeleteAccount = async (acc: StaffAccountInfo) => {
+    setNotice(null);
+    try {
+      await apiRequest(`/api/staff-accounts/${acc.id}`, {
+        method: 'DELETE',
+      });
+      setConfirmDeleteId(null);
+      setNotice({
+        type: 'success',
+        text: tx(
+          lang,
+          `Authority account "${acc.username}" permanently deleted.`,
+          `انتظامی اکاؤنٹ "${acc.username}" مستقل طور پر حذف کر دیا گیا۔`
+        ),
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Delete failed.', 'حذف نہیں ہو سکا۔'),
       });
     }
   };
@@ -783,14 +826,15 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
             </div>
             <div>
               <label className="block text-xs font-semibold text-[#072f5e] mb-1">
-                {tx(lang, 'Initial Password (min 6 chars)', 'ابتدائی پاس ورڈ (کم از کم 6 حروف)')}
+                {tx(lang, 'Initial Password (8+ chars, A-Z, a-z, 0-9, symbol)', 'ابتدائی پاس ورڈ (کم از کم 8 حروف، بڑا/چھوٹا حرف، ہندسہ اور علامت)')}
               </label>
               <input
                 type="password"
                 required
-                minLength={6}
+                minLength={8}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="Staff@2026"
                 className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 text-sm"
               />
             </div>
@@ -844,14 +888,43 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
                       >
                         <Edit3 className="h-3.5 w-3.5" />
                       </button>
-                      {acc.role !== 'vendor' && (
-                        <button
-                          type="button"
-                          onClick={() => handleToggleAccount(acc)}
-                          className="rounded border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
-                        >
-                          {acc.active ? tx(lang, 'Disable', 'معطل کریں') : tx(lang, 'Enable', 'فعال کریں')}
-                        </button>
+                      {acc.role !== 'vendor' && acc.id !== currentUserId && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleAccount(acc)}
+                            className="rounded border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                          >
+                            {acc.active ? tx(lang, 'Disable', 'معطل کریں') : tx(lang, 'Enable', 'فعال کریں')}
+                          </button>
+                          {confirmDeleteId === acc.id ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteAccount(acc)}
+                                className="rounded bg-red-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-red-700 cursor-pointer"
+                              >
+                                {tx(lang, 'Confirm', 'پکا حذف')}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="rounded border border-slate-200 px-1.5 py-1 text-[11px] font-semibold text-slate-500 hover:bg-slate-50 cursor-pointer"
+                              >
+                                {tx(lang, 'No', 'نہیں')}
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(acc.id)}
+                              className="rounded border border-red-200 p-1 text-red-600 hover:bg-red-50 cursor-pointer"
+                              title={tx(lang, 'Delete Account', 'اکاؤنٹ مستقل حذف کریں')}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
                   </td>
@@ -924,11 +997,11 @@ export const InstitutionSettingsModule: React.FC<InstitutionSettingsModuleProps>
               )}
               <div>
                 <label className="block font-semibold mb-1">
-                  {tx(lang, 'New Password (leave blank to keep unchanged)', 'نیا پاس ورڈ (تبدیل نہ کرنے کے لیے خالی چھوڑ دیں)')}
+                  {tx(lang, 'New Password (min 8 chars + symbol, leave blank to keep)', 'نیا پاس ورڈ (کم از کم 8 حروف و علامت، یا خالی چھوڑ دیں)')}
                 </label>
                 <input
                   type="password"
-                  minLength={6}
+                  minLength={8}
                   value={editAccForm.newPassword}
                   onChange={(e) => setEditAccForm({ ...editAccForm, newPassword: e.target.value })}
                   className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2"

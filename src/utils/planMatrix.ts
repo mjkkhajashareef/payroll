@@ -1,4 +1,4 @@
-import type { SaaSPlan } from '../types/erp';
+import type { FeatureKey, FeatureOverrides, SaaSPlan } from '../types/erp';
 
 export interface PlanCapabilities {
   plan: SaaSPlan;
@@ -20,6 +20,25 @@ export interface PlanCapabilities {
   fullSecurityAuditLog: boolean;
 }
 
+export const FEATURE_OVERRIDE_OPTIONS: Array<{
+  key: FeatureKey;
+  minPlan: SaaSPlan;
+  labelEn: string;
+  labelUr: string;
+}> = [
+  { key: 'leaveManagement', minPlan: 'Standard', labelEn: 'Leave Management & Approvals', labelUr: 'رخصت مینجمنٹ اور منظوری' },
+  { key: 'attendanceCorrections', minPlan: 'Standard', labelEn: 'Attendance Corrections', labelUr: 'حاضری کی تصحیح' },
+  { key: 'lateFineAndOvertime', minPlan: 'Standard', labelEn: 'Late Fine & Overtime Rules', labelUr: 'تاخیر جرمانہ اور اوور ٹائم' },
+  { key: 'taleemProCsv', minPlan: 'Standard', labelEn: '17-Column CSV Import / Export', labelUr: '17-کالم سی ایس وی امپورٹ / ایکسپورٹ' },
+  { key: 'biometricIntegration', minPlan: 'Advance', labelEn: 'Biometric Integration (USB + Cloud)', labelUr: 'بایومیٹرک انٹیگریشن' },
+  { key: 'indianStatutoryPayroll', minPlan: 'Advance', labelEn: 'Statutory PF / ESIC / PT / TDS Payroll', labelUr: 'قانونی PF / ESIC / PT / TDS پے رول' },
+  { key: 'gpsGeofencedSelfCheckIn', minPlan: 'Premium', labelEn: 'Mobile GPS Geofenced Check-In', labelUr: 'موبائل جی پی ایس چیک ان' },
+  { key: 'dailyWorkReports', minPlan: 'Premium', labelEn: 'Daily Work Reports', labelUr: 'روزانہ کارکردگی رپورٹس' },
+  { key: 'whatsappAlerts', minPlan: 'Premium', labelEn: 'WhatsApp Payslip & Alerts', labelUr: 'واٹس ایپ پے سلپ الرٹس' },
+  { key: 'multiBranchSupport', minPlan: 'Premium', labelEn: 'Multi-Branch Support', labelUr: 'ملٹی برانچ سپورٹ' },
+  { key: 'fullSecurityAuditLog', minPlan: 'Premium', labelEn: 'Full Security Audit Log', labelUr: 'مکمل سیکیورٹی آڈٹ لاگ' },
+];
+
 const RANK: Record<SaaSPlan, number> = {
   Basic: 1,
   Standard: 2,
@@ -27,8 +46,9 @@ const RANK: Record<SaaSPlan, number> = {
   Premium: 4,
 };
 
-export function getPlanCapabilities(plan: SaaSPlan): PlanCapabilities {
+export function getPlanCapabilities(plan: SaaSPlan, featureOverrides?: FeatureOverrides): PlanCapabilities {
   const rank = RANK[plan] ?? 1;
+  const ov = featureOverrides || {};
   return {
     plan,
     rank,
@@ -36,17 +56,17 @@ export function getPlanCapabilities(plan: SaaSPlan): PlanCapabilities {
     manualAttendance: rank >= 1,
     shiftManagement: rank >= 1,
     basicPayrollAndPayslip: rank >= 1,
-    leaveManagement: rank >= 2,
-    attendanceCorrections: rank >= 2,
-    lateFineAndOvertime: rank >= 2,
-    taleemProCsv: rank >= 2,
-    biometricIntegration: rank >= 3,
-    indianStatutoryPayroll: rank >= 3,
-    gpsGeofencedSelfCheckIn: rank >= 4,
-    dailyWorkReports: rank >= 4,
-    whatsappAlerts: rank >= 4,
-    multiBranchSupport: rank >= 4,
-    fullSecurityAuditLog: rank >= 4,
+    leaveManagement: rank >= 2 || Boolean(ov.leaveManagement),
+    attendanceCorrections: rank >= 2 || Boolean(ov.attendanceCorrections),
+    lateFineAndOvertime: rank >= 2 || Boolean(ov.lateFineAndOvertime),
+    taleemProCsv: rank >= 2 || Boolean(ov.taleemProCsv),
+    biometricIntegration: rank >= 3 || Boolean(ov.biometricIntegration),
+    indianStatutoryPayroll: rank >= 3 || Boolean(ov.indianStatutoryPayroll),
+    gpsGeofencedSelfCheckIn: rank >= 4 || Boolean(ov.gpsGeofencedSelfCheckIn),
+    dailyWorkReports: rank >= 4 || Boolean(ov.dailyWorkReports),
+    whatsappAlerts: rank >= 4 || Boolean(ov.whatsappAlerts),
+    multiBranchSupport: rank >= 4 || Boolean(ov.multiBranchSupport),
+    fullSecurityAuditLog: rank >= 4 || Boolean(ov.fullSecurityAuditLog),
   };
 }
 

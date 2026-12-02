@@ -108,7 +108,7 @@ CREATE TABLE IF NOT EXISTS `biometric_devices` (
   `location` VARCHAR(120),
   `push_token` VARCHAR(120) NOT NULL,
   `last_sync_at` DATETIME NULL,
-  `status` ENUM('Online', 'Offline') NOT NULL DEFAULT 'Online',
+  `status` ENUM('Online', 'Offline', 'Disabled') NOT NULL DEFAULT 'Online',
   `total_punches_synced` INT NOT NULL DEFAULT 0,
   UNIQUE KEY `uq_tenant_serial` (`tenant_id`, `serial_number`),
   FOREIGN KEY (`tenant_id`) REFERENCES `tenants`(`id`) ON DELETE CASCADE

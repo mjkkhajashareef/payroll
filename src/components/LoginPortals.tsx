@@ -270,8 +270,8 @@ export const AuthorityLoginScreen: React.FC<LoginProps> = ({
               <div className="border-t border-slate-100 pt-2 text-[11px] text-slate-500">
                 {tx(
                   lang,
-                  'Protected by 5-attempt brute-force lockout (15 min) and 30-minute idle session auto-logout.',
-                  '5 غلط کوششوں پر 15 منٹ لاک آؤٹ اور 30 منٹ عدم فعالیت پر خودکار لاگ آؤٹ سیکیورٹی فعال ہے۔'
+                  'Protected by 5-attempt IP & username brute-force lockout (30 min), single-session enforcement, and 30-minute idle auto-logout.',
+                  '5 غلط کوششوں پر 30 منٹ IP اور یوزر نیم لاک آؤٹ، سنگل سیشن اور 30 منٹ عدم فعالیت پر خودکار لاگ آؤٹ سیکیورٹی فعال ہے۔'
                 )}
               </div>
             </div>

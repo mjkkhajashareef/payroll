@@ -107,6 +107,7 @@ export function createDefaultTenant(overrides: Partial<TenantConfig> = {}): Tena
       workingDaysPerMonth: 26,
     },
     leavePolicy: defaultLeavePolicy(overrides.leavePolicy),
+    featureOverrides: overrides.featureOverrides || {},
     whatsappEnabled: overrides.whatsappEnabled ?? true,
   };
 }
@@ -752,7 +753,7 @@ export function buildPayrollRunObject(
   status: 'Draft' | 'Reviewed' | 'Approved' = 'Draft',
   existingItems?: PayrollLineItem[]
 ): PayrollRun & { tenantId: string } {
-  const caps = getPlanCapabilities(tenant.saasPlan);
+  const caps = getPlanCapabilities(tenant.saasPlan, tenant.featureOverrides);
   const rules = tenant.payrollRules;
   const workingDays = Math.max(1, rules.workingDaysPerMonth);
 
@@ -901,6 +902,7 @@ function normalizeDb(db: ErpDatabase): ErpDatabase {
   }
   for (const t of db.tenants) {
     if (!t.leavePolicy) t.leavePolicy = defaultLeavePolicy();
+    if (!t.featureOverrides) t.featureOverrides = {};
     if (t.id === 'tenant-1' && t.institutionName === 'Al-Noor International Academy & Trust') {
       t.institutionName = 'Techno Evident';
       if (t.subdomain === 'payroll.taleempro.com') {
@@ -912,6 +914,7 @@ function normalizeDb(db: ErpDatabase): ErpDatabase {
     }
   }
   if (!db.tenant.leavePolicy) db.tenant.leavePolicy = defaultLeavePolicy();
+  if (!db.tenant.featureOverrides) db.tenant.featureOverrides = {};
   if (db.tenant.id === 'tenant-1' && db.tenant.institutionName === 'Al-Noor International Academy & Trust') {
     db.tenant.institutionName = 'Techno Evident';
     if (db.tenant.subdomain === 'payroll.taleempro.com') db.tenant.subdomain = 'payroll.technoevident.tech';

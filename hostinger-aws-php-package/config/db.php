@@ -9,8 +9,9 @@ declare(strict_types=1);
 
 define('IDLE_TIMEOUT_SECONDS', 1800); // 30 minutes
 define('MAX_LOGIN_ATTEMPTS', 5);
-define('LOCKOUT_SECONDS', 900); // 15 minutes
+define('LOCKOUT_SECONDS', 1800); // 30 minutes
 define('JSON_FALLBACK_FILE', __DIR__ . '/../data/erp-fallback.json');
+define('TENANT_META_FILE', __DIR__ . '/../data/tenant-meta.json');
 
 if (session_status() === PHP_SESSION_NONE) {
     ini_set('session.gc_maxlifetime', (string)IDLE_TIMEOUT_SECONDS);
@@ -115,6 +116,8 @@ function default_tenant_seed(array $overrides = []): array {
         'license_status' => 'Active',
         'branches' => ['Main Campus', 'North Wing', 'City Center'],
         'leave_policy' => default_leave_policy(),
+        'feature_overrides' => [],
+        'disabled_device_ids' => [],
         'billing_hold' => false,
         'nazim_issued_password' => '',
         'geofence_enabled' => 1,
@@ -371,4 +374,251 @@ function plan_rank(string $plan): int {
         'Standard' => 2,
         default => 1,
     };
+}
+
+function send_security_headers(): void {
+    if (headers_sent()) return;
+    header('X-Frame-Options: SAMEORIGIN');
+    header('X-Content-Type-Options: nosniff');
+    header('Referrer-Policy: strict-origin-when-cross-origin');
+    header('Permissions-Policy: geolocation=(self)');
+    header('X-XSS-Protection: 1; mode=block');
+}
+
+function sanitize_plain_text($value, int $maxLen = 500): string {
+    $str = strip_tags((string)($value ?? ''));
+    $str = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $str) ?? $str;
+    $str = trim($str);
+    if (function_exists('mb_substr')) {
+        return mb_substr($str, 0, $maxLen, 'UTF-8');
+    }
+    return substr($str, 0, $maxLen);
+}
+
+function strong_password_error(string $password): ?string {
+    if (strlen($password) < 8) {
+        return 'Password must be at least 8 characters long.';
+    }
+    if (
+        !preg_match('/[A-Z]/', $password) ||
+        !preg_match('/[a-z]/', $password) ||
+        !preg_match('/[0-9]/', $password) ||
+        !preg_match('/[^A-Za-z0-9]/', $password)
+    ) {
+        return 'Password must include uppercase, lowercase, number, and special symbol (e.g. Staff@2026).';
+    }
+    return null;
+}
+
+function valid_feature_keys(): array {
+    return [
+        'leaveManagement',
+        'attendanceCorrections',
+        'lateFineAndOvertime',
+        'taleemProCsv',
+        'biometricIntegration',
+        'indianStatutoryPayroll',
+        'gpsGeofencedSelfCheckIn',
+        'dailyWorkReports',
+        'whatsappAlerts',
+        'multiBranchSupport',
+        'fullSecurityAuditLog',
+    ];
+}
+
+function sanitize_feature_overrides($raw): array {
+    if (!is_array($raw)) return [];
+    $out = [];
+    foreach (valid_feature_keys() as $k) {
+        if (!empty($raw[$k])) {
+            $out[$k] = true;
+        }
+    }
+    return $out;
+}
+
+function build_capabilities(string $plan, array $overrides = []): array {
+    $rank = plan_rank($plan);
+    $ov = sanitize_feature_overrides($overrides);
+    return [
+        'plan' => $plan,
+        'rank' => $rank,
+        'employeeDirectory' => $rank >= 1,
+        'manualAttendance' => $rank >= 1,
+        'shiftManagement' => $rank >= 1,
+        'basicPayrollAndPayslip' => $rank >= 1,
+        'leaveManagement' => $rank >= 2 || !empty($ov['leaveManagement']),
+        'attendanceCorrections' => $rank >= 2 || !empty($ov['attendanceCorrections']),
+        'lateFineAndOvertime' => $rank >= 2 || !empty($ov['lateFineAndOvertime']),
+        'taleemProCsv' => $rank >= 2 || !empty($ov['taleemProCsv']),
+        'biometricIntegration' => $rank >= 3 || !empty($ov['biometricIntegration']),
+        'indianStatutoryPayroll' => $rank >= 3 || !empty($ov['indianStatutoryPayroll']),
+        'gpsGeofencedSelfCheckIn' => $rank >= 4 || !empty($ov['gpsGeofencedSelfCheckIn']),
+        'dailyWorkReports' => $rank >= 4 || !empty($ov['dailyWorkReports']),
+        'whatsappAlerts' => $rank >= 4 || !empty($ov['whatsappAlerts']),
+        'multiBranchSupport' => $rank >= 4 || !empty($ov['multiBranchSupport']),
+        'fullSecurityAuditLog' => $rank >= 4 || !empty($ov['fullSecurityAuditLog']),
+    ];
+}
+
+function load_tenant_meta_map(): array {
+    if (isset($GLOBALS['__tsp_tenant_meta_cache']) && is_array($GLOBALS['__tsp_tenant_meta_cache'])) {
+        return $GLOBALS['__tsp_tenant_meta_cache'];
+    }
+    $map = [];
+    if (is_file(TENANT_META_FILE) && is_readable(TENANT_META_FILE)) {
+        $decoded = json_decode((string)file_get_contents(TENANT_META_FILE), true);
+        if (is_array($decoded)) {
+            $map = $decoded;
+        }
+    }
+    $GLOBALS['__tsp_tenant_meta_cache'] = $map;
+    return $map;
+}
+
+function get_tenant_meta_entry(string $tenantId): array {
+    if ($tenantId === '') return [];
+    $map = load_tenant_meta_map();
+    return isset($map[$tenantId]) && is_array($map[$tenantId]) ? $map[$tenantId] : [];
+}
+
+function save_tenant_meta_entry(
+    string $tenantId,
+    array $branches,
+    array $leavePolicy,
+    bool $billingHold,
+    string $issuedPass = '',
+    array $featureOverrides = [],
+    array $disabledDeviceIds = []
+): void {
+    if ($tenantId === '') return;
+    $dir = dirname(TENANT_META_FILE);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0750, true);
+    }
+    $map = load_tenant_meta_map();
+    $map[$tenantId] = [
+        'branches' => array_values($branches),
+        'leavePolicy' => default_leave_policy($leavePolicy),
+        'billingHold' => $billingHold,
+        'nazimIssuedPassword' => $issuedPass,
+        'featureOverrides' => sanitize_feature_overrides($featureOverrides),
+        'disabledDeviceIds' => array_values(array_unique(array_filter(array_map('strval', $disabledDeviceIds)))),
+        'updatedAt' => gmdate('c'),
+    ];
+    $GLOBALS['__tsp_tenant_meta_cache'] = $map;
+    @file_put_contents(TENANT_META_FILE, json_encode($map, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), LOCK_EX);
+}
+
+function delete_tenant_meta_entry(string $tenantId): void {
+    if ($tenantId === '') return;
+    $map = load_tenant_meta_map();
+    if (!isset($map[$tenantId])) return;
+    unset($map[$tenantId]);
+    $GLOBALS['__tsp_tenant_meta_cache'] = $map;
+    @file_put_contents(TENANT_META_FILE, json_encode($map, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), LOCK_EX);
+}
+
+function parse_tenant_branches_meta(array $row): array {
+    $branches = is_array($row['branches'] ?? null) ? $row['branches'] : null;
+    $leavePolicyRaw = is_array($row['leave_policy'] ?? null) ? $row['leave_policy'] : [];
+    $billingHold = !empty($row['billing_hold']);
+    $issuedPass = isset($row['nazim_issued_password']) && is_string($row['nazim_issued_password']) ? $row['nazim_issued_password'] : '';
+    $featureOverrides = is_array($row['feature_overrides'] ?? null) ? sanitize_feature_overrides($row['feature_overrides']) : [];
+    $disabledDeviceIds = is_array($row['disabled_device_ids'] ?? null) ? array_values(array_map('strval', $row['disabled_device_ids'])) : [];
+
+    $sidecar = (!is_array($row['branches'] ?? null) && !empty($row['id']))
+        ? get_tenant_meta_entry((string)$row['id'])
+        : [];
+    if (!empty($sidecar)) {
+        if ($branches === null && is_array($sidecar['branches'] ?? null) && count($sidecar['branches']) > 0) {
+            $branches = $sidecar['branches'];
+        }
+        if (empty($leavePolicyRaw) && is_array($sidecar['leavePolicy'] ?? null)) {
+            $leavePolicyRaw = $sidecar['leavePolicy'];
+        }
+        if (array_key_exists('billingHold', $sidecar)) {
+            $billingHold = !empty($sidecar['billingHold']);
+        }
+        if ($issuedPass === '' && !empty($sidecar['nazimIssuedPassword'])) {
+            $issuedPass = (string)$sidecar['nazimIssuedPassword'];
+        }
+        if (empty($featureOverrides) && is_array($sidecar['featureOverrides'] ?? null)) {
+            $featureOverrides = sanitize_feature_overrides($sidecar['featureOverrides']);
+        }
+        if (empty($disabledDeviceIds) && is_array($sidecar['disabledDeviceIds'] ?? null)) {
+            $disabledDeviceIds = array_values(array_map('strval', $sidecar['disabledDeviceIds']));
+        }
+    }
+
+    $rawMetaJson = '';
+    if (!empty($row['branches_json'])) {
+        $rawMetaJson = (string)$row['branches_json'];
+    } elseif (!empty($row['branches']) && is_string($row['branches'])) {
+        $rawMetaJson = (string)$row['branches'];
+    }
+
+    if ($rawMetaJson !== '') {
+        $decoded = json_decode($rawMetaJson, true);
+        if (is_array($decoded)) {
+            $isList = ($decoded === [] || array_keys($decoded) === range(0, count($decoded) - 1));
+            if ($isList) {
+                if ($branches === null) $branches = $decoded;
+            } else {
+                if ($branches === null && is_array($decoded['branches'] ?? null)) {
+                    $branches = $decoded['branches'];
+                }
+                if (empty($leavePolicyRaw) && is_array($decoded['leavePolicy'] ?? null)) {
+                    $leavePolicyRaw = $decoded['leavePolicy'];
+                }
+                if (!array_key_exists('billingHold', $sidecar) && !$billingHold && !empty($decoded['billingHold'])) {
+                    $billingHold = true;
+                }
+                if ($issuedPass === '' && !empty($decoded['nazimIssuedPassword'])) {
+                    $issuedPass = (string)$decoded['nazimIssuedPassword'];
+                }
+                if (empty($featureOverrides) && is_array($decoded['featureOverrides'] ?? null)) {
+                    $featureOverrides = sanitize_feature_overrides($decoded['featureOverrides']);
+                }
+                if (empty($disabledDeviceIds) && is_array($decoded['disabledDeviceIds'] ?? null)) {
+                    $disabledDeviceIds = array_values(array_map('strval', $decoded['disabledDeviceIds']));
+                }
+            }
+        }
+    }
+
+    if (!is_array($branches) || count($branches) === 0) {
+        $branches = ['Main Campus', 'North Wing', 'City Center'];
+    }
+
+    return [
+        'branches' => array_values($branches),
+        'leavePolicy' => default_leave_policy($leavePolicyRaw),
+        'billingHold' => $billingHold,
+        'nazimIssuedPassword' => $issuedPass,
+        'featureOverrides' => $featureOverrides,
+        'disabledDeviceIds' => array_values(array_unique(array_filter($disabledDeviceIds))),
+    ];
+}
+
+function encode_tenant_branches_meta(
+    array $branches,
+    array $leavePolicy,
+    bool $billingHold,
+    string $issuedPass = '',
+    array $featureOverrides = [],
+    array $disabledDeviceIds = []
+): string {
+    return json_encode([
+        'branches' => array_values($branches),
+        'leavePolicy' => default_leave_policy($leavePolicy),
+        'billingHold' => $billingHold,
+        'nazimIssuedPassword' => $issuedPass,
+        'featureOverrides' => sanitize_feature_overrides($featureOverrides),
+        'disabledDeviceIds' => array_values(array_unique(array_filter(array_map('strval', $disabledDeviceIds)))),
+    ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+}
+
+if (PHP_SAPI !== 'cli') {
+    send_security_headers();
 }

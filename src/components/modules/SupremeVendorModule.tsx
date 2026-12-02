@@ -27,6 +27,7 @@ import {
 } from '../../i18n/translations';
 import type {
   BrandKey,
+  FeatureOverrides,
   LicenseStatus,
   OrganizationSummary,
   SaaSPlan,
@@ -34,7 +35,12 @@ import type {
   TenantConfig,
 } from '../../types/erp';
 import { apiRequest } from '../../utils/api';
-import { getPlanDescription } from '../../utils/planMatrix';
+import {
+  FEATURE_OVERRIDE_OPTIONS,
+  getPlanCapabilities,
+  getPlanDescription,
+} from '../../utils/planMatrix';
+import { validateStrongPassword } from '../../utils/security';
 
 interface SupremeVendorModuleProps {
   tenant: TenantConfig;
@@ -100,6 +106,9 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
     nazimAccount?.displayName || 'Client Super Admin (Nazim)'
   );
   const [nazimNewPassword, setNazimNewPassword] = useState('');
+  const [featureOverrides, setFeatureOverrides] = useState<FeatureOverrides>(
+    tenant.featureOverrides || {}
+  );
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
@@ -131,6 +140,7 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
     setNazimUsername(nAcc?.username || 'nazim');
     setNazimDisplayName(nAcc?.displayName || 'Client Super Admin (Nazim)');
     setNazimNewPassword('');
+    setFeatureOverrides(tenant.featureOverrides || {});
   }, [tenant, staffAccounts]);
 
   // Create New Client Organization modal
@@ -148,6 +158,7 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
     nazimUsername: '',
     nazimDisplayName: '',
     nazimPassword: '',
+    featureOverrides: {} as FeatureOverrides,
   });
 
   // Edit Organization modal
@@ -166,7 +177,80 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
     nazimUsername: '',
     nazimDisplayName: '',
     nazimPassword: '',
+    featureOverrides: {} as FeatureOverrides,
   });
+
+  const renderFeatureOverrideGrid = (
+    selectedPlan: SaaSPlan,
+    currentOverrides: FeatureOverrides,
+    onChangeOverrides: (next: FeatureOverrides) => void
+  ) => {
+    const baseCaps = getPlanCapabilities(selectedPlan);
+    return (
+      <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-bold text-[#072f5e]">
+            {tx(
+              lang,
+              'Per-Client Custom Feature Add-Ons (Override Plan Defaults)',
+              'کلائنٹ کے لیے اضافی ماڈیولز (پلان کے علاوہ حسبِ ضرورت فیچرز فعال کریں)'
+            )}
+          </div>
+          <span className="text-[11px] text-slate-500">
+            {tx(
+              lang,
+              `Included in ${selectedPlan} Plan + custom checked add-ons`,
+              `${translatePlan(selectedPlan, lang)} پلان میں شامل فیچرز + اضافی منتخب کردہ فیچرز`
+            )}
+          </span>
+        </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+          {FEATURE_OVERRIDE_OPTIONS.map((opt) => {
+            const includedInPlan = Boolean(baseCaps[opt.key]);
+            const enabledByOverride = Boolean(currentOverrides[opt.key]);
+            const checked = includedInPlan || enabledByOverride;
+            return (
+              <label
+                key={opt.key}
+                className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 ${
+                  includedInPlan
+                    ? 'border-emerald-200 bg-emerald-50/60 text-slate-700'
+                    : enabledByOverride
+                    ? 'border-[#0077d9]/40 bg-[#eef4fc] text-[#072f5e]'
+                    : 'border-slate-200 bg-white text-slate-700 cursor-pointer hover:bg-slate-50'
+                }`}
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <input
+                    type="checkbox"
+                    disabled={includedInPlan}
+                    checked={checked}
+                    onChange={(e) =>
+                      onChangeOverrides({
+                        ...currentOverrides,
+                        [opt.key]: e.target.checked,
+                      })
+                    }
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-[#0077d9]"
+                  />
+                  <span className="truncate font-medium">
+                    {lang === 'ur' ? opt.labelUr : opt.labelEn}
+                  </span>
+                </span>
+                <span className="shrink-0 text-[10px] font-semibold text-slate-500">
+                  {includedInPlan
+                    ? tx(lang, 'Plan', 'پلان')
+                    : enabledByOverride
+                    ? tx(lang, 'Add-On', 'اضافی')
+                    : opt.minPlan}
+                </span>
+              </label>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
 
   // Plan & Status Aggregates
   const stats = useMemo(() => {
@@ -207,6 +291,13 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (nazimNewPassword.trim()) {
+      const pwCheck = validateStrongPassword(nazimNewPassword.trim());
+      if (!pwCheck.valid) {
+        setNotice({ type: 'error', text: pwCheck.error || tx(lang, 'Weak password.', 'پاس ورڈ مضبوط نہیں ہے۔') });
+        return;
+      }
+    }
     setSaving(true);
     setNotice(null);
     try {
@@ -226,6 +317,7 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
           subdomain,
           licenseExpiry,
           licenseStatus,
+          featureOverrides,
           nazimUsername,
           nazimDisplayName,
           nazimNewPassword: nazimNewPassword || undefined,
@@ -258,6 +350,11 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
       setModalError(tx(lang, 'Please enter a valid subdomain.', 'براہِ کرم درست سب ڈومین درج کریں۔'));
       return;
     }
+    const pwCheck = validateStrongPassword(createForm.nazimPassword.trim());
+    if (!pwCheck.valid) {
+      setModalError(pwCheck.error || tx(lang, 'Weak password.', 'پاس ورڈ مضبوط نہیں ہے۔'));
+      return;
+    }
     setSaving(true);
     setNotice(null);
     setModalError(null);
@@ -274,6 +371,7 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
           institutionEmail: createForm.institutionEmail.trim(),
           institutionAddress: createForm.institutionAddress.trim(),
           branches: createForm.branchesText.split(',').map((b) => b.trim()).filter(Boolean),
+          featureOverrides: createForm.featureOverrides,
           nazimUsername: createForm.nazimUsername.trim(),
           nazimDisplayName: createForm.nazimDisplayName.trim() || `${createForm.institutionName.trim()} Nazim`,
           nazimPassword: createForm.nazimPassword.trim(),
@@ -301,6 +399,7 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
         nazimUsername: '',
         nazimDisplayName: '',
         nazimPassword: '',
+        featureOverrides: {},
       });
       await onRefresh();
     } catch (err) {
@@ -329,6 +428,7 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
       nazimUsername: org.nazimUsername || '',
       nazimDisplayName: org.nazimDisplayName || '',
       nazimPassword: '',
+      featureOverrides: org.featureOverrides || {},
     });
   };
 
@@ -336,9 +436,12 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
     e.preventDefault();
     if (!editingOrg) return;
     const cleanSub = normalizeSubPreview(editForm.subdomain);
-    if (editForm.nazimPassword.trim().length > 0 && editForm.nazimPassword.trim().length < 6) {
-      setModalError(tx(lang, 'Password must be at least 6 characters (or leave blank to keep existing).', 'پاس ورڈ کم از کم 6 حروف کا ہونا چاہیے۔'));
-      return;
+    if (editForm.nazimPassword.trim().length > 0) {
+      const pwCheck = validateStrongPassword(editForm.nazimPassword.trim());
+      if (!pwCheck.valid) {
+        setModalError(pwCheck.error || tx(lang, 'Weak password.', 'پاس ورڈ مضبوط نہیں ہے۔'));
+        return;
+      }
     }
     setSaving(true);
     setNotice(null);
@@ -357,6 +460,7 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
           institutionEmail: editForm.institutionEmail.trim(),
           institutionAddress: editForm.institutionAddress.trim(),
           branches: editForm.branchesText.split(',').map((b) => b.trim()).filter(Boolean),
+          featureOverrides: editForm.featureOverrides,
           nazimUsername: editForm.nazimUsername.trim() || undefined,
           nazimDisplayName: editForm.nazimDisplayName.trim() || undefined,
           nazimNewPassword: editForm.nazimPassword.trim() || undefined,
@@ -622,6 +726,12 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
                       <span className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-bold text-[#072f5e]">
                         {org.brand} · {translatePlan(org.saasPlan, lang)}
                       </span>
+                      {Object.values(org.featureOverrides || {}).filter(Boolean).length > 0 && (
+                        <span className="rounded border border-[#0077d9]/30 bg-[#eef4fc] px-2 py-0.5 text-[10px] font-bold text-[#0077d9]">
+                          +{Object.values(org.featureOverrides || {}).filter(Boolean).length}{' '}
+                          {tx(lang, 'Add-Ons', 'اضافی فیچرز')}
+                        </span>
+                      )}
                       <span
                         className={`rounded border px-2 py-0.5 text-[10px] font-bold ${statusBadgeClasses(
                           org.licenseStatus
@@ -961,12 +1071,14 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
                 type="password"
                 value={nazimNewPassword}
                 onChange={(e) => setNazimNewPassword(e.target.value)}
-                placeholder={tx(lang, 'Min 6 chars — saved for client handover', 'کم از کم 6 حروف')}
+                placeholder={tx(lang, '8+ chars (A-Z, a-z, 0-9, symbol)', '8+ حروف (بڑا/چھوٹا حرف، نمبر، علامت)')}
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
               />
             </div>
           </div>
         </div>
+
+        {renderFeatureOverrideGrid(saasPlan, featureOverrides, setFeatureOverrides)}
 
         {/* Plan preview cards */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-4 text-xs">
@@ -1136,7 +1248,7 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
                 <label className="block font-semibold mb-1">{tx(lang, 'Nazim Initial Password *', 'ناظم پاس ورڈ *')}</label>
                 <input
                   required
-                  minLength={6}
+                  minLength={8}
                   value={createForm.nazimPassword}
                   onChange={(e) => setCreateForm({ ...createForm, nazimPassword: e.target.value })}
                   placeholder="Suffah@2026"
@@ -1153,6 +1265,9 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
                 />
               </div>
             </div>
+            {renderFeatureOverrideGrid(createForm.saasPlan, createForm.featureOverrides, (next) =>
+              setCreateForm({ ...createForm, featureOverrides: next })
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -1296,11 +1411,14 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
                 <input
                   value={editForm.nazimPassword}
                   onChange={(e) => setEditForm({ ...editForm, nazimPassword: e.target.value })}
-                  placeholder={editingOrg.nazimIssuedPassword ? `${tx(lang, 'Current:', 'موجودہ:')} ${editingOrg.nazimIssuedPassword}` : tx(lang, 'Enter 6+ char password to store & issue', 'محفوظ کرنے کے لیے نیا پاس ورڈ لکھیں')}
+                  placeholder={editingOrg.nazimIssuedPassword ? `${tx(lang, 'Current:', 'موجودہ:')} ${editingOrg.nazimIssuedPassword}` : tx(lang, '8+ chars with uppercase, digit & symbol', '8+ حروف، بڑا حرف، ہندسہ و علامت')}
                   className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 font-mono"
                 />
               </div>
             </div>
+            {renderFeatureOverrideGrid(editForm.saasPlan, editForm.featureOverrides, (next) =>
+              setEditForm({ ...editForm, featureOverrides: next })
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"

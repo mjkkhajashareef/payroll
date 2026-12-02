@@ -293,6 +293,7 @@ export function translateStatus(status: string, lang: Language): string {
     'On Hold': 'ہولڈ پر',
     'Expiring Soon': 'جلد ختم ہونے والا',
     Suspended: 'معطل',
+    Disabled: 'غیر فعال / معطل',
     Expired: 'میعاد ختم',
     Online: 'آن لائن',
     Offline: 'آف لائن',

@@ -22,6 +22,7 @@ import {
   formatIstDateTime,
   getLocalTodayDate,
   parseCsvLine,
+  validateStrongPassword,
 } from './security';
 
 const STORAGE_KEY = 'staffpay_netlify_erp_state_v2';
@@ -79,6 +80,7 @@ function createDefaultTenant(): TenantConfig {
     licenseStatus: 'Active',
     branches: ['Main Campus', 'North Wing', 'City Center'],
     leavePolicy: defaultLeavePolicy(),
+    featureOverrides: {},
     geofence: {
       enabled: true,
       latitude: 17.385044,
@@ -372,7 +374,7 @@ function computeLocalPayrollRun(
   generatedBy: string,
   status: PayrollRun['status'] = 'Draft'
 ): PayrollRun {
-  const caps = getPlanCapabilities(tenant.saasPlan);
+  const caps = getPlanCapabilities(tenant.saasPlan, tenant.featureOverrides);
   const r = tenant.payrollRules;
   const wd = Math.max(1, r.workingDaysPerMonth);
   const grace = Math.max(0, Number(r.lateGraceMinutes ?? 0));
@@ -538,14 +540,14 @@ export async function handleLocalFallbackApi<T>(
     const locks = getLockMap();
     const rec = locks[key];
     if (rec?.lockedUntil && rec.lockedUntil > Date.now()) {
-      throw new Error('Account temporarily locked due to 5 failed attempts. Try again in 15 minutes.');
+      throw new Error('Account temporarily locked due to 5 failed attempts. Try again in 30 minutes.');
     }
     const found = state.users.find((u) => u.username.toLowerCase() === username.toLowerCase() && u.active);
     if (!found || found.passwordPlain !== password) {
       const next = (rec?.attempts || 0) + 1;
-      locks[key] = { attempts: next, lockedUntil: next >= 5 ? Date.now() + 15 * 60000 : null };
+      locks[key] = { attempts: next, lockedUntil: next >= 5 ? Date.now() + 30 * 60000 : null };
       saveLockMap(locks);
-      throw new Error(next >= 5 ? 'Too many failed attempts. Locked for 15 minutes.' : `Invalid username or password. ${5 - next} attempt(s) remaining.`);
+      throw new Error(next >= 5 ? 'Too many failed attempts. Locked for 30 minutes.' : `Invalid username or password. ${5 - next} attempt(s) remaining.`);
     }
     delete locks[key];
     saveLockMap(locks);
@@ -622,8 +624,15 @@ export async function handleLocalFallbackApi<T>(
     return { user: currentUser, tenant: activeTenant } as T;
   }
 
+  const isSuperAdmin = currentUser.role === 'super_admin';
+  const assertOperationalRole = () => {
+    if (isSuperAdmin) {
+      throw new Error('Super Admin (Nazim) is restricted to governance & setup. Delegate daily operations to Admin/Manager accounts.');
+    }
+  };
+
   if (path === '/api/bootstrap') {
-    const caps = getPlanCapabilities(activeTenant.saasPlan);
+    const caps = getPlanCapabilities(activeTenant.saasPlan, activeTenant.featureOverrides);
     const tShifts = state.shifts.filter((s) => (s.tenantId || 'tenant-1') === activeTenantId);
     const tEmployees = state.employees.filter((e) => (e.tenantId || 'tenant-1') === activeTenantId);
     const tDevices = state.devices.filter((d) => (d.tenantId || 'tenant-1') === activeTenantId);
@@ -677,9 +686,11 @@ export async function handleLocalFallbackApi<T>(
     const subdomain = normalizeSub(String(body.subdomain || ''));
     const nazimUsername = String(body.nazimUsername || '').trim();
     const nazimPassword = String(body.nazimPassword || '');
-    if (!instName || !subdomain || !nazimUsername || nazimPassword.length < 6) {
-      throw new Error('Institution name, subdomain, Nazim username, and password (6+ chars) are required.');
+    if (!instName || !subdomain || !nazimUsername) {
+      throw new Error('Institution name, subdomain, and Nazim username are required.');
     }
+    const pwCheck = validateStrongPassword(nazimPassword);
+    if (!pwCheck.valid) throw new Error(pwCheck.error);
     if (state.users.some((u) => u.username.toLowerCase() === nazimUsername.toLowerCase())) {
       throw new Error('Nazim username is already registered.');
     }
@@ -699,6 +710,7 @@ export async function handleLocalFallbackApi<T>(
       licenseExpiry: String(body.licenseExpiry || '2027-03-31'),
       licenseStatus: 'Active',
       branches,
+      featureOverrides: body.featureOverrides && typeof body.featureOverrides === 'object' ? body.featureOverrides : {},
       geofence: { ...base.geofence, label: `${branches[0]} Boundary` },
     };
     state.tenants.push(newTenant);
@@ -758,6 +770,7 @@ export async function handleLocalFallbackApi<T>(
     if (body.licenseExpiry) target.licenseExpiry = String(body.licenseExpiry);
     if (body.licenseStatus) target.licenseStatus = body.licenseStatus;
     if (Array.isArray(body.branches) && body.branches.length > 0) target.branches = body.branches;
+    if (body.featureOverrides && typeof body.featureOverrides === 'object') target.featureOverrides = body.featureOverrides;
     const nazim = state.users.find((u) => (u.tenantId || 'tenant-1') === targetId && u.role === 'super_admin');
     if (nazim) {
       if (body.nazimUsername && String(body.nazimUsername).trim()) {
@@ -769,7 +782,11 @@ export async function handleLocalFallbackApi<T>(
       }
       if (body.nazimDisplayName) nazim.displayName = String(body.nazimDisplayName);
       const nextPass = String(body.nazimNewPassword || body.nazimPassword || '').trim();
-      if (nextPass.length >= 6) nazim.passwordPlain = nextPass;
+      if (nextPass) {
+        const pwCheck = validateStrongPassword(nextPass);
+        if (!pwCheck.valid) throw new Error(pwCheck.error);
+        nazim.passwordPlain = nextPass;
+      }
     }
     saveState(state);
     return { organization: buildOrgSummaries(state).find((o) => o.id === targetId), tenant: target } as T;
@@ -801,6 +818,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/tenant' && method === 'PUT') {
+    if (currentUser.role !== 'vendor') throw new Error('Supreme Vendor privilege required.');
     if (body.subdomain && String(body.subdomain).trim()) {
       const nextSub = normalizeSub(String(body.subdomain));
       if (state.tenants.some((t) => t.id !== activeTenant.id && t.subdomain.toLowerCase() === nextSub)) {
@@ -820,8 +838,13 @@ export async function handleLocalFallbackApi<T>(
     if (body.institutionPhone !== undefined) activeTenant.institutionPhone = body.institutionPhone;
     if (body.institutionEmail !== undefined) activeTenant.institutionEmail = body.institutionEmail;
     if (Array.isArray(body.branches) && body.branches.length > 0) activeTenant.branches = body.branches;
+    if (body.featureOverrides && typeof body.featureOverrides === 'object') activeTenant.featureOverrides = body.featureOverrides;
     const nazim = state.users.find((u) => (u.tenantId || 'tenant-1') === activeTenantId && u.role === 'super_admin');
     const nextPass = String(body.nazimNewPassword || body.nazimPassword || '').trim();
+    if (nextPass) {
+      const pwCheck = validateStrongPassword(nextPass);
+      if (!pwCheck.valid) throw new Error(pwCheck.error);
+    }
     if (nazim) {
       if (body.nazimUsername && String(body.nazimUsername).trim()) {
         const nextU = String(body.nazimUsername).trim();
@@ -831,8 +854,8 @@ export async function handleLocalFallbackApi<T>(
         nazim.username = nextU;
       }
       if (body.nazimDisplayName && String(body.nazimDisplayName).trim()) nazim.displayName = String(body.nazimDisplayName).trim();
-      if (nextPass.length >= 6) nazim.passwordPlain = nextPass;
-    } else if (body.nazimUsername && String(body.nazimUsername).trim() && nextPass.length >= 6) {
+      if (nextPass) nazim.passwordPlain = nextPass;
+    } else if (body.nazimUsername && String(body.nazimUsername).trim() && nextPass) {
       const nextU = String(body.nazimUsername).trim();
       if (state.users.some((u) => u.username.toLowerCase() === nextU.toLowerCase())) {
         throw new Error('Nazim username already exists.');
@@ -849,12 +872,14 @@ export async function handleLocalFallbackApi<T>(
       });
     }
     saveState(state);
-    return { tenant: activeTenant, capabilities: getPlanCapabilities(activeTenant.saasPlan) } as T;
+    return { tenant: activeTenant, capabilities: getPlanCapabilities(activeTenant.saasPlan, activeTenant.featureOverrides) } as T;
   }
 
   if (path === '/api/settings' && method === 'PUT') {
+    const existingOverrides = activeTenant.featureOverrides;
     Object.assign(activeTenant, {
       ...body,
+      featureOverrides: existingOverrides,
       geofence: body.geofence ? { ...activeTenant.geofence, ...body.geofence } : activeTenant.geofence,
       payrollRules: body.payrollRules ? { ...activeTenant.payrollRules, ...body.payrollRules } : activeTenant.payrollRules,
       leavePolicy: body.leavePolicy ? defaultLeavePolicy({ ...(activeTenant.leavePolicy || {}), ...body.leavePolicy }) : activeTenant.leavePolicy,
@@ -864,6 +889,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/employees' && method === 'POST') {
+    assertOperationalRole();
     const cleanId = String(body.employeeId || '').trim().toUpperCase();
     if (!cleanId || !String(body.name || '').trim()) {
       throw new Error('Employee ID and Name are required.');
@@ -888,6 +914,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path.startsWith('/api/employees/') && method === 'PUT') {
+    assertOperationalRole();
     const id = path.split('/').pop();
     const emp = state.employees.find((e) => e.id === id && (e.tenantId || 'tenant-1') === activeTenantId);
     if (!emp) throw new Error('Employee not found.');
@@ -917,6 +944,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path.startsWith('/api/employees/') && method === 'DELETE') {
+    assertOperationalRole();
     const id = path.split('/').pop();
     state.employees = state.employees.filter((e) => !(e.id === id && (e.tenantId || 'tenant-1') === activeTenantId));
     saveState(state);
@@ -924,6 +952,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/employees/import-csv' && method === 'POST') {
+    assertOperationalRole();
     const cleanedCsv = String(body.csvText || '').replace(/^\uFEFF/, '');
     const lines = cleanedCsv.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     let imported = 0;
@@ -1027,6 +1056,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/attendance/manual' && method === 'POST') {
+    assertOperationalRole();
     const emp = state.employees.find((e) => e.employeeId === body.employeeId && (e.tenantId || 'tenant-1') === activeTenantId);
     if (!emp) throw new Error('Employee not found.');
     const shift = state.shifts.find((s) => s.id === emp.shiftId);
@@ -1144,6 +1174,9 @@ export async function handleLocalFallbackApi<T>(
         (body.serialNumber && d.serialNumber === String(body.serialNumber).toUpperCase()) ||
         (body.pushToken && d.pushToken === body.pushToken)
     );
+    if (dev && (dev.status === 'Disabled' || dev.status === 'Offline')) {
+      throw new Error(`DEVICE_DISABLED: Biometric terminal ${dev.serialNumber} is ${dev.status}. Incoming punches are blocked.`);
+    }
     const targetTenantId = dev?.tenantId || activeTenantId;
     const targetTenant = getTenantById(state, targetTenantId);
     if (targetTenant.licenseStatus === 'On Hold' || targetTenant.licenseStatus === 'Suspended') {
@@ -1191,7 +1224,6 @@ export async function handleLocalFallbackApi<T>(
     }
     if (dev) {
       dev.lastSyncAt = new Date().toISOString();
-      dev.status = 'Online';
       dev.totalPunchesSynced += 1;
     }
     saveState(state);
@@ -1199,6 +1231,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/payroll/generate' && method === 'POST') {
+    assertOperationalRole();
     const existing = state.payrollRuns.find((r) => (r.tenantId || 'tenant-1') === activeTenantId && r.month === body.month);
     if (existing?.status === 'Approved') {
       throw new Error('Payroll for this month is already Approved & Locked. Reopen first to recalculate.');
@@ -1214,6 +1247,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path.startsWith('/api/payroll/') && path.endsWith('/status') && method === 'PUT') {
+    assertOperationalRole();
     const id = path.split('/')[3];
     const run = state.payrollRuns.find((r) => r.id === id && (r.tenantId || 'tenant-1') === activeTenantId);
     if (!run) throw new Error('Payroll run not found.');
@@ -1226,6 +1260,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/leaves' && method === 'POST') {
+    if (currentUser.portal === 'user') assertOperationalRole();
     const empId = currentUser.portal === 'login' ? currentUser.employeeId : body.employeeId;
     const emp = state.employees.find((e) => e.employeeId === empId && (e.tenantId || 'tenant-1') === activeTenantId);
     if (!emp) throw new Error('Employee not found.');
@@ -1245,6 +1280,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path.startsWith('/api/leaves/') && method === 'PUT') {
+    assertOperationalRole();
     const id = path.split('/').pop();
     const lv = state.leaves.find((l) => l.id === id && (l.tenantId || 'tenant-1') === activeTenantId);
     if (!lv) throw new Error('Leave request not found.');
@@ -1258,6 +1294,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path.startsWith('/api/leaves/') && method === 'DELETE') {
+    assertOperationalRole();
     const id = path.split('/').pop();
     state.leaves = state.leaves.filter((l) => !(l.id === id && (l.tenantId || 'tenant-1') === activeTenantId));
     saveState(state);
@@ -1265,6 +1302,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/work-reports' && method === 'POST') {
+    if (currentUser.portal === 'user') assertOperationalRole();
     const emp = state.employees.find((e) => e.employeeId === currentUser.employeeId && (e.tenantId || 'tenant-1') === activeTenantId);
     const wr: WorkReport & ScopedItem = { tenantId: activeTenantId, id: `wr-${Date.now()}`, employeeId: currentUser.employeeId || '', employeeName: emp?.name || currentUser.displayName, department: emp?.department || '', date: body.date || getLocalTodayDate(), summary: body.summary, tasksCompleted: body.tasksCompleted, hoursSpent: Number(body.hoursSpent || 7), submittedAt: new Date().toISOString() };
     state.workReports.unshift(wr);
@@ -1273,6 +1311,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/attendance/correction' && method === 'POST') {
+    assertOperationalRole();
     const att = state.attendance.find((a) => a.id === body.attendanceId && (a.tenantId || 'tenant-1') === activeTenantId);
     if (!att) throw new Error('Attendance record not found.');
     const shift = state.shifts.find((s) => s.id === att.shiftId);
@@ -1294,6 +1333,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/biometric/devices' && method === 'POST') {
+    assertOperationalRole();
     const dev: BiometricDevice & ScopedItem = {
       tenantId: activeTenantId,
       id: `dev-${Date.now()}`, deviceName: body.deviceName, serialNumber: String(body.serialNumber || '').toUpperCase(),
@@ -1307,6 +1347,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path.startsWith('/api/biometric/devices/') && method === 'PUT') {
+    assertOperationalRole();
     const id = path.split('/').pop();
     const dev = state.devices.find((d) => d.id === id && (d.tenantId || 'tenant-1') === activeTenantId);
     if (!dev) throw new Error('Device not found.');
@@ -1324,6 +1365,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path.startsWith('/api/biometric/devices/') && method === 'DELETE') {
+    assertOperationalRole();
     const id = path.split('/').pop();
     state.devices = state.devices.filter((d) => !(d.id === id && (d.tenantId || 'tenant-1') === activeTenantId));
     saveState(state);
@@ -1331,6 +1373,7 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/biometric/map-employee' && method === 'POST') {
+    assertOperationalRole();
     const emp = state.employees.find((e) => e.employeeId === body.employeeId && (e.tenantId || 'tenant-1') === activeTenantId);
     if (emp) emp.biometricId = String(body.biometricId || '').trim();
     saveState(state);
@@ -1338,6 +1381,13 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/biometric/import' && method === 'POST') {
+    assertOperationalRole();
+    if (body.deviceSerial && body.deviceSerial !== 'USB-OFFLINE') {
+      const targetDev = state.devices.find((d) => (d.tenantId || 'tenant-1') === activeTenantId && d.serialNumber === body.deviceSerial);
+      if (targetDev && (targetDev.status === 'Disabled' || targetDev.status === 'Offline')) {
+        throw new Error(`DEVICE_DISABLED: Selected device "${targetDev.deviceName}" is ${targetDev.status}.`);
+      }
+    }
     const lines = String(body.rawLogText || '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
     let matchedRecords = 0;
     let totalPunchesParsed = 0;
@@ -1405,7 +1455,6 @@ export async function handleLocalFallbackApi<T>(
       if (dev) {
         dev.lastSyncAt = new Date().toISOString();
         dev.totalPunchesSynced += totalPunchesParsed;
-        dev.status = 'Online';
       }
     }
     saveState(state);
@@ -1413,6 +1462,8 @@ export async function handleLocalFallbackApi<T>(
   }
 
   if (path === '/api/staff-accounts' && method === 'POST') {
+    const pwCheck = validateStrongPassword(String(body.password || ''));
+    if (!pwCheck.valid) throw new Error(pwCheck.error);
     const newU: LocalUserAccount = {
       tenantId: activeTenantId,
       id: `usr-${Date.now()}`, username: body.username, displayName: body.displayName || body.username,
@@ -1428,16 +1479,37 @@ export async function handleLocalFallbackApi<T>(
     const id = path.split('/').pop();
     const u = state.users.find((x) => x.id === id && (x.tenantId || 'tenant-1') === activeTenantId);
     if (!u) throw new Error('Account not found.');
+    if (body.newPassword) {
+      const pwCheck = validateStrongPassword(String(body.newPassword));
+      if (!pwCheck.valid) throw new Error(pwCheck.error);
+      u.passwordPlain = String(body.newPassword);
+    }
     if (typeof body.active === 'boolean') u.active = body.active;
     if (body.displayName) u.displayName = String(body.displayName);
     if (body.branch) u.branch = String(body.branch);
     if (body.role && ['super_admin', 'admin', 'manager'].includes(body.role)) u.role = body.role;
-    if (body.newPassword && String(body.newPassword).length >= 6) u.passwordPlain = String(body.newPassword);
+    saveState(state);
+    return { ok: true } as T;
+  }
+
+  if (
+    (path.startsWith('/api/staff-accounts/') && method === 'DELETE') ||
+    (path.startsWith('/api/staff-accounts/') && path.endsWith('/delete') && method === 'POST')
+  ) {
+    const parts = path.split('/');
+    const id = parts[3];
+    const u = state.users.find((x) => x.id === id && (x.tenantId || 'tenant-1') === activeTenantId);
+    if (!u) throw new Error('Account not found.');
+    if (u.role === 'vendor' || u.id === currentUser.id) {
+      throw new Error('Cannot delete Supreme Vendor account or currently signed-in user.');
+    }
+    state.users = state.users.filter((x) => x.id !== id);
     saveState(state);
     return { ok: true } as T;
   }
 
   if (path.startsWith('/api/payroll/') && path.endsWith('/item') && method === 'PUT') {
+    assertOperationalRole();
     const id = path.split('/')[3];
     const run = state.payrollRuns.find((r) => r.id === id && (r.tenantId || 'tenant-1') === activeTenantId);
     if (run?.status === 'Approved') throw new Error('Approved payroll run is locked. Reopen first to edit allowances.');

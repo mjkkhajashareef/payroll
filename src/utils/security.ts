@@ -174,3 +174,17 @@ export function calculateMonthLeaveBreakdown(
   };
 }
 
+export function validateStrongPassword(password: string): { valid: boolean; error?: string } {
+  if (password.length < 8) {
+    return { valid: false, error: 'Password must be at least 8 characters long.' };
+  }
+  if (!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9]/.test(password) || !/[^A-Za-z0-9]/.test(password)) {
+    return {
+      valid: false,
+      error: 'Password must include uppercase, lowercase, number, and special symbol (e.g. Staff@2026).',
+    };
+  }
+  return { valid: true };
+}
+
+

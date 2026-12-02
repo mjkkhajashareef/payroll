@@ -22,6 +22,21 @@ export interface AuthUser {
 
 export type LicenseStatus = 'Active' | 'Expiring Soon' | 'On Hold' | 'Suspended';
 
+export type FeatureKey =
+  | 'leaveManagement'
+  | 'attendanceCorrections'
+  | 'lateFineAndOvertime'
+  | 'taleemProCsv'
+  | 'biometricIntegration'
+  | 'indianStatutoryPayroll'
+  | 'gpsGeofencedSelfCheckIn'
+  | 'dailyWorkReports'
+  | 'whatsappAlerts'
+  | 'multiBranchSupport'
+  | 'fullSecurityAuditLog';
+
+export type FeatureOverrides = Partial<Record<FeatureKey, boolean>>;
+
 export interface LeavePolicy {
   casualLeavesPerYear: number;
   sickLeavesPerYear: number;
@@ -41,6 +56,7 @@ export interface OrganizationSummary {
   licenseExpiry: string;
   licenseStatus: LicenseStatus;
   branches: string[];
+  featureOverrides?: FeatureOverrides;
   institutionAddress?: string;
   institutionPhone?: string;
   institutionEmail?: string;
@@ -87,6 +103,7 @@ export interface TenantConfig {
     workingDaysPerMonth: number;
   };
   leavePolicy?: LeavePolicy;
+  featureOverrides?: FeatureOverrides;
   whatsappEnabled: boolean;
 }
 
@@ -140,7 +157,7 @@ export interface BiometricDevice {
   location: string;
   pushToken: string;
   lastSyncAt: string | null;
-  status: 'Online' | 'Offline';
+  status: 'Online' | 'Offline' | 'Disabled';
   totalPunchesSynced: number;
 }
 

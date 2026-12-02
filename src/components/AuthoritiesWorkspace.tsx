@@ -137,6 +137,7 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
   const [inspectingClient, setInspectingClient] = useState(false);
 
   const isVendorMasterMode = user.role === 'vendor' && !inspectingClient;
+  const isSuperAdminGovernanceMode = user.role === 'super_admin';
 
   const todayStr = getLocalTodayDate();
   const todayAtt = attendance.filter((a) => a.date === todayStr);
@@ -189,7 +190,7 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
       key: 'employees',
       label: t.employees,
       icon: <Users className="h-4 w-4" />,
-      visible: !isVendorMasterMode,
+      visible: !isVendorMasterMode && !isSuperAdminGovernanceMode,
       locked: !capabilities.employeeDirectory,
     },
     {
@@ -203,14 +204,14 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
       key: 'attendance',
       label: t.attendance,
       icon: <CalendarCheck className="h-4 w-4" />,
-      visible: !isVendorMasterMode,
+      visible: !isVendorMasterMode && !isSuperAdminGovernanceMode,
       locked: !capabilities.manualAttendance,
     },
     {
       key: 'biometric',
       label: t.biometric,
       icon: <Fingerprint className="h-4 w-4" />,
-      visible: !isVendorMasterMode,
+      visible: !isVendorMasterMode && !isSuperAdminGovernanceMode,
       locked: !capabilities.biometricIntegration,
       requiredPlan: 'Advance',
     },
@@ -218,7 +219,7 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
       key: 'leaves',
       label: t.leaves,
       icon: <CalendarCheck className="h-4 w-4" />,
-      visible: !isVendorMasterMode,
+      visible: !isVendorMasterMode && !isSuperAdminGovernanceMode,
       locked: !capabilities.leaveManagement,
       requiredPlan: 'Standard',
     },
@@ -226,14 +227,14 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
       key: 'payroll',
       label: t.payroll,
       icon: <Receipt className="h-4 w-4" />,
-      visible: !isVendorMasterMode,
+      visible: !isVendorMasterMode && !isSuperAdminGovernanceMode,
       locked: !capabilities.basicPayrollAndPayslip,
     },
     {
       key: 'workReports',
       label: t.workReports,
       icon: <FileText className="h-4 w-4" />,
-      visible: !isVendorMasterMode,
+      visible: !isVendorMasterMode && !isSuperAdminGovernanceMode,
       locked: !capabilities.dailyWorkReports,
       requiredPlan: 'Premium',
     },
@@ -247,9 +248,12 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
     },
   ];
 
+  const superAdminAllowedModules: ModuleKey[] = ['overview', 'settings', 'shifts', 'audit'];
   const resolvedActiveModule: ModuleKey =
     isVendorMasterMode && activeModule !== 'supreme' && activeModule !== 'audit'
       ? 'supreme'
+      : isSuperAdminGovernanceMode && !superAdminAllowedModules.includes(activeModule)
+      ? 'overview'
       : activeModule;
 
   const currentNav = navItems.find((n) => n.key === resolvedActiveModule);
@@ -492,13 +496,15 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
                   <h2 className="text-sm font-bold text-[#072f5e]">
                     {tx(lang, 'Latest Attendance Activity', 'حاضری کی تازہ سرگرمیاں')}
                   </h2>
-                  <button
-                    type="button"
-                    onClick={() => onSelectModule('attendance')}
-                    className="text-xs font-semibold text-[#0077d9] hover:underline cursor-pointer"
-                  >
-                    {tx(lang, 'Open Full Register →', 'مکمل حاضری رجسٹر کھولیں ←')}
-                  </button>
+                  {!isSuperAdminGovernanceMode && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectModule('attendance')}
+                      className="text-xs font-semibold text-[#0077d9] hover:underline cursor-pointer"
+                    >
+                      {tx(lang, 'Open Full Register →', 'مکمل حاضری رجسٹر کھولیں ←')}
+                    </button>
+                  )}
                 </div>
                 <table className="w-full text-start text-xs">
                   <thead className="border-b border-slate-200 bg-slate-50 text-[#072f5e]">
@@ -545,12 +551,13 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
               <InstitutionSettingsModule
                 tenant={tenant}
                 staffAccounts={staffAccounts}
+                currentUserId={user.id}
                 lang={lang}
                 onRefresh={onRefresh}
               />
             )}
 
-          {resolvedActiveModule === 'employees' && (
+          {resolvedActiveModule === 'employees' && !isSuperAdminGovernanceMode && (
             <EmployeesModule
               tenant={tenant}
               capabilities={capabilities}
@@ -570,7 +577,7 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
             />
           )}
 
-          {resolvedActiveModule === 'attendance' && (
+          {resolvedActiveModule === 'attendance' && !isSuperAdminGovernanceMode && (
             <AttendanceModule
               employees={employees}
               attendance={attendance}
@@ -581,7 +588,7 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
             />
           )}
 
-          {resolvedActiveModule === 'biometric' &&
+          {resolvedActiveModule === 'biometric' && !isSuperAdminGovernanceMode &&
             (capabilities.biometricIntegration ? (
               <BiometricModule
                 tenant={tenant}
@@ -595,7 +602,7 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
               renderLockedNotice('Advance')
             ))}
 
-          {resolvedActiveModule === 'leaves' &&
+          {resolvedActiveModule === 'leaves' && !isSuperAdminGovernanceMode &&
             (capabilities.leaveManagement ? (
               <LeavesModule
                 tenant={tenant}
@@ -608,7 +615,7 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
               renderLockedNotice('Standard')
             ))}
 
-          {resolvedActiveModule === 'payroll' && (
+          {resolvedActiveModule === 'payroll' && !isSuperAdminGovernanceMode && (
             <PayrollModule
               tenant={tenant}
               capabilities={capabilities}
@@ -620,7 +627,7 @@ export const AuthoritiesWorkspace: React.FC<AuthoritiesWorkspaceProps> = ({
             />
           )}
 
-          {resolvedActiveModule === 'workReports' &&
+          {resolvedActiveModule === 'workReports' && !isSuperAdminGovernanceMode &&
             (capabilities.dailyWorkReports ? (
               <WorkReportsModule workReports={workReports} lang={lang} />
             ) : (

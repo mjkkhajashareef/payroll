@@ -4,7 +4,7 @@ import type { AuthUser, PortalType } from '../types/erp';
 
 export const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
 export const LOCKOUT_MAX_ATTEMPTS = 5;
-export const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+export const LOCKOUT_DURATION_MS = 30 * 60 * 1000; // 30 minutes
 export const SESSION_COOKIE_NAME = 'te_erp_session';
 
 export interface SessionRecord {
@@ -111,7 +111,7 @@ export function recordFailedAttempt(portal: PortalType, identifier: string): {
       lockedUntil: now + LOCKOUT_DURATION_MS,
       lastAttemptAt: now,
     });
-    return { locked: true, attemptsRemaining: 0, lockedMinutes: 15 };
+    return { locked: true, attemptsRemaining: 0, lockedMinutes: 30 };
   }
   loginAttempts.set(key, {
     attempts: nextAttempts,
@@ -131,6 +131,12 @@ export function clearFailedAttempts(portal: PortalType, identifier: string): voi
 }
 
 export function createSession(user: AuthUser, ipAddress: string): SessionRecord {
+  // Single-session enforcement: evict any older active session for the same user account
+  for (const [tok, rec] of sessions.entries()) {
+    if (rec.user.id === user.id && rec.user.portal === user.portal) {
+      sessions.delete(tok);
+    }
+  }
   const token = crypto.randomBytes(32).toString('hex');
   const now = Date.now();
   const session: SessionRecord = {
@@ -143,6 +149,22 @@ export function createSession(user: AuthUser, ipAddress: string): SessionRecord 
   };
   sessions.set(token, session);
   return session;
+}
+
+export function destroySessionsByUserId(userId: string): void {
+  for (const [tok, rec] of sessions.entries()) {
+    if (rec.user.id === userId) {
+      sessions.delete(tok);
+    }
+  }
+}
+
+export function sanitizePlainText(value: unknown, maxLen = 500): string {
+  return String(value ?? '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .trim()
+    .slice(0, maxLen);
 }
 
 export function getSession(token: string | undefined): {
