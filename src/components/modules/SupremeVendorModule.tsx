@@ -101,7 +101,20 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
   );
   const [nazimNewPassword, setNazimNewPassword] = useState('');
   const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
+
+  const normalizeSubPreview = (raw: string): string => {
+    const clean = raw
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//i, '')
+      .split('/')[0]
+      .split(':')[0]
+      .replace(/^\.+|\.+$/g, '');
+    if (!clean) return '';
+    return clean.includes('.') ? clean : `${clean}.technoevident.tech`;
+  };
 
   useEffect(() => {
     const nAcc = staffAccounts.find((s) => s.role === 'super_admin');
@@ -219,16 +232,20 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
         }),
       });
       setNazimNewPassword('');
-      setNotice(
-        tx(
+      setNotice({
+        type: 'success',
+        text: tx(
           lang,
           `Saved ${institutionName} · ${brand} (${saasPlan} Plan) on ${subdomain}.`,
           `${institutionName} محفوظ ہو گیا · ${brand} (${translatePlan(saasPlan, lang)} پلان) برائے ${subdomain}۔`
-        )
-      );
+        ),
+      });
       await onRefresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : tx(lang, 'Failed to update organization.', 'ادارے کی تفصیلات محفوظ نہیں ہو سکیں۔'));
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Failed to update organization.', 'ادارے کی تفصیلات محفوظ نہیں ہو سکیں۔'),
+      });
     } finally {
       setSaving(false);
     }
@@ -236,34 +253,41 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
 
   const handleCreateOrg = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanSub = normalizeSubPreview(createForm.subdomain);
+    if (!cleanSub) {
+      setModalError(tx(lang, 'Please enter a valid subdomain.', 'براہِ کرم درست سب ڈومین درج کریں۔'));
+      return;
+    }
     setSaving(true);
     setNotice(null);
+    setModalError(null);
     try {
       await apiRequest('/api/organizations', {
         method: 'POST',
         body: JSON.stringify({
-          institutionName: createForm.institutionName,
-          subdomain: createForm.subdomain,
+          institutionName: createForm.institutionName.trim(),
+          subdomain: cleanSub,
           brand: createForm.brand,
           saasPlan: createForm.saasPlan,
           licenseExpiry: createForm.licenseExpiry,
-          institutionPhone: createForm.institutionPhone,
-          institutionEmail: createForm.institutionEmail,
-          institutionAddress: createForm.institutionAddress,
+          institutionPhone: createForm.institutionPhone.trim(),
+          institutionEmail: createForm.institutionEmail.trim(),
+          institutionAddress: createForm.institutionAddress.trim(),
           branches: createForm.branchesText.split(',').map((b) => b.trim()).filter(Boolean),
-          nazimUsername: createForm.nazimUsername,
-          nazimDisplayName: createForm.nazimDisplayName || `${createForm.institutionName} Nazim`,
-          nazimPassword: createForm.nazimPassword,
+          nazimUsername: createForm.nazimUsername.trim(),
+          nazimDisplayName: createForm.nazimDisplayName.trim() || `${createForm.institutionName.trim()} Nazim`,
+          nazimPassword: createForm.nazimPassword.trim(),
         }),
       });
       setShowCreateModal(false);
-      setNotice(
-        tx(
+      setNotice({
+        type: 'success',
+        text: tx(
           lang,
-          `Client "${createForm.institutionName}" created on ${createForm.subdomain} with Nazim ID "${createForm.nazimUsername}".`,
-          `نیا کلائنٹ "${createForm.institutionName}" (${createForm.subdomain}) ناظم آئی ڈی "${createForm.nazimUsername}" کے ساتھ تیار کر دیا گیا ہے۔`
-        )
-      );
+          `Client "${createForm.institutionName}" created on ${cleanSub} with Nazim ID "${createForm.nazimUsername}".`,
+          `نیا کلائنٹ "${createForm.institutionName}" (${cleanSub}) ناظم آئی ڈی "${createForm.nazimUsername}" کے ساتھ تیار کر دیا گیا ہے۔`
+        ),
+      });
       setCreateForm({
         institutionName: '',
         subdomain: '',
@@ -280,13 +304,16 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
       });
       await onRefresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : tx(lang, 'Could not create organization.', 'نیا ادارہ نہیں بن سکا۔'));
+      const msg = err instanceof Error ? err.message : tx(lang, 'Could not create organization.', 'نیا ادارہ نہیں بن سکا۔');
+      setModalError(msg);
+      setNotice({ type: 'error', text: msg });
     } finally {
       setSaving(false);
     }
   };
 
   const openEditOrgModal = (org: OrganizationSummary) => {
+    setModalError(null);
     setEditingOrg(org);
     setEditForm({
       institutionName: org.institutionName,
@@ -308,38 +335,47 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
   const handleUpdateOrg = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingOrg) return;
+    const cleanSub = normalizeSubPreview(editForm.subdomain);
+    if (editForm.nazimPassword.trim().length > 0 && editForm.nazimPassword.trim().length < 6) {
+      setModalError(tx(lang, 'Password must be at least 6 characters (or leave blank to keep existing).', 'پاس ورڈ کم از کم 6 حروف کا ہونا چاہیے۔'));
+      return;
+    }
     setSaving(true);
     setNotice(null);
+    setModalError(null);
     try {
-      await apiRequest(`/api/organizations/${editingOrg.id}`, {
-        method: 'PUT',
+      await apiRequest(`/api/organizations/${editingOrg.id}/update`, {
+        method: 'POST',
         body: JSON.stringify({
-          institutionName: editForm.institutionName,
-          subdomain: editForm.subdomain,
+          institutionName: editForm.institutionName.trim(),
+          subdomain: cleanSub || editForm.subdomain.trim(),
           brand: editForm.brand,
           saasPlan: editForm.saasPlan,
           licenseExpiry: editForm.licenseExpiry,
           licenseStatus: editForm.licenseStatus,
-          institutionPhone: editForm.institutionPhone,
-          institutionEmail: editForm.institutionEmail,
-          institutionAddress: editForm.institutionAddress,
+          institutionPhone: editForm.institutionPhone.trim(),
+          institutionEmail: editForm.institutionEmail.trim(),
+          institutionAddress: editForm.institutionAddress.trim(),
           branches: editForm.branchesText.split(',').map((b) => b.trim()).filter(Boolean),
-          nazimUsername: editForm.nazimUsername || undefined,
-          nazimDisplayName: editForm.nazimDisplayName || undefined,
-          nazimNewPassword: editForm.nazimPassword || undefined,
+          nazimUsername: editForm.nazimUsername.trim() || undefined,
+          nazimDisplayName: editForm.nazimDisplayName.trim() || undefined,
+          nazimNewPassword: editForm.nazimPassword.trim() || undefined,
         }),
       });
       setEditingOrg(null);
-      setNotice(
-        tx(
+      setNotice({
+        type: 'success',
+        text: tx(
           lang,
-          `Updated client "${editForm.institutionName}" (${editForm.subdomain}).`,
-          `کلائنٹ "${editForm.institutionName}" (${editForm.subdomain}) اپ ڈیٹ ہو گیا۔`
-        )
-      );
+          `Updated client "${editForm.institutionName}" (${cleanSub || editForm.subdomain}).`,
+          `کلائنٹ "${editForm.institutionName}" (${cleanSub || editForm.subdomain}) اپ ڈیٹ ہو گیا۔`
+        ),
+      });
       await onRefresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : tx(lang, 'Could not update organization.', 'تبدیلیاں محفوظ نہیں ہو سکیں۔'));
+      const msg = err instanceof Error ? err.message : tx(lang, 'Could not update organization.', 'تبدیلیاں محفوظ نہیں ہو سکیں۔');
+      setModalError(msg);
+      setNotice({ type: 'error', text: msg });
     } finally {
       setSaving(false);
     }
@@ -349,20 +385,24 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
     setActionBusyId(org.id);
     setNotice(null);
     try {
-      await apiRequest(`/api/organizations/${org.id}`, {
-        method: 'PUT',
+      await apiRequest(`/api/organizations/${org.id}/update`, {
+        method: 'POST',
         body: JSON.stringify({ licenseStatus: nextStatus }),
       });
-      setNotice(
-        tx(
+      setNotice({
+        type: 'success',
+        text: tx(
           lang,
           `${org.institutionName} subscription marked as ${nextStatus}.`,
           `${org.institutionName} کی سبسکرپشن "${translateStatus(nextStatus, lang)}" کر دی گئی ہے۔`
-        )
-      );
+        ),
+      });
       await onRefresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : tx(lang, 'Status update failed.', 'کیفیت تبدیل نہیں ہو سکی۔'));
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Status update failed.', 'کیفیت تبدیل نہیں ہو سکی۔'),
+      });
     } finally {
       setActionBusyId(null);
     }
@@ -372,17 +412,21 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
     setActionBusyId(org.id);
     setNotice(null);
     try {
-      await apiRequest(`/api/organizations/${org.id}`, { method: 'DELETE' });
-      setNotice(
-        tx(
+      await apiRequest(`/api/organizations/${org.id}/delete`, { method: 'POST' });
+      setNotice({
+        type: 'success',
+        text: tx(
           lang,
           `Organization "${org.institutionName}" removed.`,
           `ادارہ "${org.institutionName}" حذف کر دیا گیا۔`
-        )
-      );
+        ),
+      });
       await onRefresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : tx(lang, 'Delete failed.', 'حذف نہیں ہو سکا۔'));
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : tx(lang, 'Delete failed.', 'حذف نہیں ہو سکا۔'),
+      });
     } finally {
       setActionBusyId(null);
     }
@@ -402,7 +446,7 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
       setCopiedId(org.id);
       setTimeout(() => setCopiedId(null), 2500);
     } catch {
-      setNotice(text);
+      setNotice({ type: 'success', text });
     }
   };
 
@@ -436,7 +480,10 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
 
         <button
           type="button"
-          onClick={() => setShowCreateModal(true)}
+          onClick={() => {
+            setModalError(null);
+            setShowCreateModal(true);
+          }}
           className="inline-flex items-center gap-1.5 rounded-lg bg-[#0077d9] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#0062b5] cursor-pointer"
         >
           <Plus className="h-4 w-4" />
@@ -445,8 +492,14 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
       </div>
 
       {notice && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
-          {notice}
+        <div
+          className={`rounded-lg border px-4 py-3 text-sm font-medium ${
+            notice.type === 'error'
+              ? 'border-red-200 bg-red-50 text-red-700'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          }`}
+        >
+          {notice.text}
         </div>
       )}
 
@@ -976,6 +1029,11 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {modalError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                {modalError}
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
               <div className="sm:col-span-2">
                 <label className="block font-semibold mb-1">{tx(lang, 'Institution Name *', 'ادارے کا نام *')}</label>
@@ -996,6 +1054,11 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
                   placeholder="suffah.technoevident.tech"
                   className="w-full rounded-lg border border-slate-200 bg-[#eef4fc] px-3 py-2 font-mono"
                 />
+                {normalizeSubPreview(createForm.subdomain) && (
+                  <div className="mt-1 text-[11px] font-mono text-[#0077d9]">
+                    https://{normalizeSubPreview(createForm.subdomain)}/user
+                  </div>
+                )}
               </div>
               <div>
                 <label className="block font-semibold mb-1">{tx(lang, 'Brand', 'برانڈ')}</label>
@@ -1129,6 +1192,11 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {modalError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                {modalError}
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
               <div className="sm:col-span-2">
                 <label className="block font-semibold mb-1">{tx(lang, 'Institution Name', 'ادارے کا نام')}</label>
@@ -1226,7 +1294,6 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
                   {tx(lang, 'Set / Reset Nazim Password (leave blank to keep existing)', 'نیا پاس ورڈ (تبدیل نہ کرنا ہو تو خالی چھوڑ دیں)')}
                 </label>
                 <input
-                  minLength={6}
                   value={editForm.nazimPassword}
                   onChange={(e) => setEditForm({ ...editForm, nazimPassword: e.target.value })}
                   placeholder={editingOrg.nazimIssuedPassword ? `${tx(lang, 'Current:', 'موجودہ:')} ${editingOrg.nazimIssuedPassword}` : tx(lang, 'Enter 6+ char password to store & issue', 'محفوظ کرنے کے لیے نیا پاس ورڈ لکھیں')}

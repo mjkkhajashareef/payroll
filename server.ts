@@ -218,12 +218,25 @@ async function startServer() {
   app.use(express.json({ limit: '5mb' }));
   app.use(express.urlencoded({ extended: true }));
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
+    const override = String(req.headers['x-http-method-override'] || '').toUpperCase();
+    if (req.method === 'POST' && ['PUT', 'PATCH', 'DELETE'].includes(override)) {
+      req.method = override;
+    }
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'geolocation=(self)');
     next();
   });
+
+  const normalizeSubdomainHost = (raw: string): string => {
+    let host = raw.trim().toLowerCase().replace(/^https?:\/\//i, '');
+    host = host.split('/')[0].split(':')[0].replace(/^\.+|\.+$/g, '');
+    if (host && !host.includes('.')) {
+      host = `${host}.technoevident.tech`;
+    }
+    return host;
+  };
 
   // Public minimal white-label brand info matched by subdomain/Host
   app.get('/api/public/brand', (req, res) => {
@@ -606,7 +619,7 @@ async function startServer() {
     };
 
     const instName = (body.institutionName || '').trim();
-    const subdomain = (body.subdomain || '').trim().toLowerCase();
+    const subdomain = normalizeSubdomainHost(body.subdomain || '');
     const nazimUser = (body.nazimUsername || '').trim();
     const nazimPass = (body.nazimPassword || '').trim();
 
@@ -685,7 +698,7 @@ async function startServer() {
     res.json({ organization: buildOrgSummaries(db).find((o) => o.id === orgId) });
   });
 
-  app.put('/api/organizations/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  const handleUpdateOrganization = (req: AuthedRequest, res: express.Response) => {
     if (req.authUser!.role !== 'vendor') {
       return res.status(403).json({ error: 'Only Supreme Vendor Admin can edit client organizations.' });
     }
@@ -704,7 +717,7 @@ async function startServer() {
       target.institutionName = body.institutionName.trim();
     }
     if (body.subdomain && body.subdomain.trim()) {
-      const nextSub = body.subdomain.trim().toLowerCase();
+      const nextSub = normalizeSubdomainHost(body.subdomain);
       if (db.tenants.some((t) => t.id !== target.id && t.subdomain.toLowerCase() === nextSub)) {
         return res.status(409).json({ error: 'Subdomain already belongs to another organization.' });
       }
@@ -761,7 +774,10 @@ async function startServer() {
     );
     saveDb(db);
     res.json({ organization: buildOrgSummaries(db).find((o) => o.id === target.id), tenant: target });
-  });
+  };
+
+  app.put('/api/organizations/:id', requireAuth, requireAuthority, handleUpdateOrganization);
+  app.post('/api/organizations/:id/update', requireAuth, requireAuthority, handleUpdateOrganization);
 
   app.post('/api/organizations/:id/switch', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
     if (req.authUser!.role !== 'vendor') {
@@ -787,7 +803,7 @@ async function startServer() {
     res.json({ ok: true, tenant: target });
   });
 
-  app.delete('/api/organizations/:id', requireAuth, requireAuthority, (req: AuthedRequest, res) => {
+  const handleDeleteOrganization = (req: AuthedRequest, res: express.Response) => {
     if (req.authUser!.role !== 'vendor') {
       return res.status(403).json({ error: 'Only Supreme Vendor Admin can delete organizations.' });
     }
@@ -827,7 +843,10 @@ async function startServer() {
     );
     saveDb(db);
     res.json({ ok: true });
-  });
+  };
+
+  app.delete('/api/organizations/:id', requireAuth, requireAuthority, handleDeleteOrganization);
+  app.post('/api/organizations/:id/delete', requireAuth, requireAuthority, handleDeleteOrganization);
 
   // Supreme Vendor Admin: Update Active Tenant Brand, Plan Tier, License, Institution Profile, Nazim Credentials
   app.put('/api/tenant', requireAuth, requireAuthority, (req: AuthedRequest, res) => {

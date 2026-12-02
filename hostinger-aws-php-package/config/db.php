@@ -7,17 +7,19 @@
  */
 declare(strict_types=1);
 
+define('IDLE_TIMEOUT_SECONDS', 1800); // 30 minutes
+define('MAX_LOGIN_ATTEMPTS', 5);
+define('LOCKOUT_SECONDS', 900); // 15 minutes
+define('JSON_FALLBACK_FILE', __DIR__ . '/../data/erp-fallback.json');
+
 if (session_status() === PHP_SESSION_NONE) {
+    ini_set('session.gc_maxlifetime', (string)IDLE_TIMEOUT_SECONDS);
+    ini_set('session.cookie_lifetime', (string)IDLE_TIMEOUT_SECONDS);
     ini_set('session.cookie_httponly', '1');
     ini_set('session.cookie_samesite', 'Lax');
     ini_set('session.use_strict_mode', '1');
     session_start();
 }
-
-define('IDLE_TIMEOUT_SECONDS', 1800); // 30 minutes
-define('MAX_LOGIN_ATTEMPTS', 5);
-define('LOCKOUT_SECONDS', 900); // 15 minutes
-define('JSON_FALLBACK_FILE', __DIR__ . '/../data/erp-fallback.json');
 
 /**
  * Safely parses ../.env (e.g. /public_html/payroll/.env on Hostinger) into getenv() / $_ENV.
@@ -212,9 +214,12 @@ function save_json_store(array $data): void {
 }
 
 function json_response(array $payload, int $status = 200): void {
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
-    echo json_encode($payload);
+    echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     exit;
 }
 
@@ -239,7 +244,24 @@ function get_bearer_token(): ?string {
         return trim($m[1]);
     }
     $xToken = $_SERVER['HTTP_X_SESSION_TOKEN'] ?? '';
-    return $xToken !== '' ? trim($xToken) : null;
+    if ($xToken !== '') {
+        return trim($xToken);
+    }
+    $cookieToken = $_COOKIE['tsp_token'] ?? '';
+    return $cookieToken !== '' ? trim((string)$cookieToken) : null;
+}
+
+function set_session_token_cookie(string $token, int $ttlSeconds = IDLE_TIMEOUT_SECONDS): void {
+    if (headers_sent()) return;
+    $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+        || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+    setcookie('tsp_token', $token, [
+        'expires' => $ttlSeconds > 0 ? (time() + $ttlSeconds) : (time() - 3600),
+        'path' => '/',
+        'secure' => $isHttps,
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
 }
 
 function sanitize_csv_cell($value): string {
@@ -257,16 +279,18 @@ function enforce_idle_session(): array {
         $pdo = get_pdo();
         if ($pdo) {
             try {
-                $stmt = $pdo->prepare('SELECT * FROM api_sessions WHERE token = ? LIMIT 1');
+                $stmt = $pdo->prepare('SELECT *, TIMESTAMPDIFF(SECOND, last_activity_at, UTC_TIMESTAMP()) AS idle_seconds FROM api_sessions WHERE token = ? LIMIT 1');
                 $stmt->execute([$token]);
                 $sess = $stmt->fetch();
                 if ($sess) {
-                    $last = strtotime((string)$sess['last_activity_at']);
-                    if ((time() - $last) > IDLE_TIMEOUT_SECONDS) {
+                    $idleSeconds = (int)($sess['idle_seconds'] ?? 0);
+                    if ($idleSeconds > IDLE_TIMEOUT_SECONDS) {
                         $pdo->prepare('DELETE FROM api_sessions WHERE token = ?')->execute([$token]);
+                        set_session_token_cookie('', -3600);
                         json_response(['error' => 'Session expired after 30 minutes of inactivity.', 'code' => 'SESSION_IDLE_EXPIRED'], 401);
                     }
                     $pdo->prepare('UPDATE api_sessions SET last_activity_at = UTC_TIMESTAMP() WHERE token = ?')->execute([$token]);
+                    set_session_token_cookie($token, IDLE_TIMEOUT_SECONDS);
                     $decodedUser = json_decode((string)$sess['user_json'], true);
                     if (is_array($decodedUser)) return $decodedUser;
                 }
@@ -280,10 +304,12 @@ function enforce_idle_session(): array {
             if ((time() - (int)$sess['last_activity']) > IDLE_TIMEOUT_SECONDS) {
                 unset($store['sessions'][$token]);
                 save_json_store($store);
+                set_session_token_cookie('', -3600);
                 json_response(['error' => 'Session expired after 30 minutes of inactivity.', 'code' => 'SESSION_IDLE_EXPIRED'], 401);
             }
             $store['sessions'][$token]['last_activity'] = time();
             save_json_store($store);
+            set_session_token_cookie($token, IDLE_TIMEOUT_SECONDS);
             return $sess['user'];
         }
     }

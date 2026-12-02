@@ -383,7 +383,18 @@ export async function handleLocalFallbackApi<T>(
   const [pathOnly, queryStr] = rawPath.split('?');
   const path = pathOnly;
   const query = new URLSearchParams(queryStr || '');
-  const method = (options.method || 'GET').toUpperCase();
+  let method = (options.method || 'GET').toUpperCase();
+  const hdrs = new Headers(options.headers || {});
+  const override = (hdrs.get('X-HTTP-Method-Override') || '').toUpperCase();
+  if (method === 'POST' && ['PUT', 'PATCH', 'DELETE'].includes(override)) {
+    method = override;
+  }
+  const normalizeSub = (raw: string): string => {
+    let host = raw.trim().toLowerCase().replace(/^https?:\/\//i, '');
+    host = host.split('/')[0].split(':')[0].replace(/^\.+|\.+$/g, '');
+    if (host && !host.includes('.')) host = `${host}.technoevident.tech`;
+    return host;
+  };
   const body = options.body ? JSON.parse(String(options.body)) : {};
   const state = loadState();
 
@@ -523,7 +534,7 @@ export async function handleLocalFallbackApi<T>(
   if (path === '/api/organizations' && method === 'POST') {
     if (currentUser.role !== 'vendor') throw new Error('Supreme Vendor privilege required.');
     const instName = String(body.institutionName || '').trim();
-    const subdomain = String(body.subdomain || '').trim().toLowerCase();
+    const subdomain = normalizeSub(String(body.subdomain || ''));
     const nazimUsername = String(body.nazimUsername || '').trim();
     const nazimPassword = String(body.nazimPassword || '');
     if (!instName || !subdomain || !nazimUsername || nazimPassword.length < 6) {
@@ -589,14 +600,17 @@ export async function handleLocalFallbackApi<T>(
     return { ok: true, tenant: target, activeTenantId: target.id } as T;
   }
 
-  if (path.startsWith('/api/organizations/') && method === 'PUT') {
+  if (
+    (path.startsWith('/api/organizations/') && !path.endsWith('/switch') && !path.endsWith('/delete') && method === 'PUT') ||
+    (path.startsWith('/api/organizations/') && path.endsWith('/update') && method === 'POST')
+  ) {
     if (currentUser.role !== 'vendor') throw new Error('Supreme Vendor privilege required.');
     const targetId = path.split('/')[3];
     const target = state.tenants.find((t) => t.id === targetId);
     if (!target) throw new Error('Organization not found.');
     if (body.brand) target.brand = body.brand;
     if (body.saasPlan) target.saasPlan = body.saasPlan as SaaSPlan;
-    if (body.subdomain) target.subdomain = String(body.subdomain).trim().toLowerCase();
+    if (body.subdomain) target.subdomain = normalizeSub(String(body.subdomain));
     if (body.institutionName) target.institutionName = String(body.institutionName).trim();
     if (body.institutionAddress !== undefined) target.institutionAddress = String(body.institutionAddress);
     if (body.institutionPhone !== undefined) target.institutionPhone = String(body.institutionPhone);
@@ -621,7 +635,10 @@ export async function handleLocalFallbackApi<T>(
     return { organization: buildOrgSummaries(state).find((o) => o.id === targetId), tenant: target } as T;
   }
 
-  if (path.startsWith('/api/organizations/') && method === 'DELETE') {
+  if (
+    (path.startsWith('/api/organizations/') && method === 'DELETE') ||
+    (path.startsWith('/api/organizations/') && path.endsWith('/delete') && method === 'POST')
+  ) {
     if (currentUser.role !== 'vendor') throw new Error('Supreme Vendor privilege required.');
     const targetId = path.split('/')[3];
     if (targetId === 'tenant-1') throw new Error('Primary system organization cannot be deleted.');

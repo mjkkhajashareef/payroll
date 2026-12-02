@@ -4,12 +4,36 @@
  * Routes /api/* calls cleanly to MySQL (PDO) with automatic JSON fallback.
  */
 declare(strict_types=1);
+ob_start();
 require_once __DIR__ . '/../config/db.php';
+
+set_exception_handler(static function (Throwable $e): void {
+    json_response([
+        'error' => 'Server error: ' . $e->getMessage(),
+        'code' => 'SERVER_ERROR',
+    ], 500);
+});
 
 $route  = trim((string)($_GET['route'] ?? ''), '/');
 $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+$methodOverride = strtoupper(trim((string)($_SERVER['HTTP_X_HTTP_METHOD_OVERRIDE'] ?? '')));
+if ($method === 'POST' && in_array($methodOverride, ['PUT', 'PATCH', 'DELETE'], true)) {
+    $method = $methodOverride;
+}
 $input  = get_json_input();
 $pdo    = get_pdo();
+
+function normalize_subdomain_host(string $raw): string {
+    $host = strtolower(trim($raw));
+    $host = preg_replace('#^https?://#i', '', $host);
+    $host = explode('/', $host)[0];
+    $host = explode(':', $host)[0];
+    $host = trim((string)$host, " \t\n\r\0\x0B.");
+    if ($host !== '' && !str_contains($host, '.')) {
+        $host .= '.technoevident.tech';
+    }
+    return $host;
+}
 
 function build_capabilities(string $plan): array {
     $rank = plan_rank($plan);
@@ -43,7 +67,8 @@ function parse_tenant_branches_meta(array $row): array {
     if (!empty($row['branches_json'])) {
         $decoded = json_decode((string)$row['branches_json'], true);
         if (is_array($decoded)) {
-            if (array_is_list($decoded)) {
+            $isList = ($decoded === [] || array_keys($decoded) === range(0, count($decoded) - 1));
+            if ($isList) {
                 if ($branches === null) $branches = $decoded;
             } else {
                 if ($branches === null && is_array($decoded['branches'] ?? null)) {
@@ -274,11 +299,12 @@ function create_api_session(?PDO $pdo, array $user): string {
     $token = bin2hex(random_bytes(24));
     $_SESSION['auth_user'] = $user;
     $_SESSION['last_activity'] = time();
+    set_session_token_cookie($token, IDLE_TIMEOUT_SECONDS);
 
     if ($pdo) {
         try {
             $stmt = $pdo->prepare('INSERT INTO api_sessions (token, user_json, last_activity_at) VALUES (?, ?, UTC_TIMESTAMP())');
-            $stmt->execute([$token, json_encode($user)]);
+            $stmt->execute([$token, json_encode($user, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)]);
             return $token;
         } catch (Throwable $e) {
             // fallback
@@ -932,6 +958,7 @@ if ($route === 'auth/logout' && $method === 'POST') {
             save_json_store($store);
         }
     }
+    set_session_token_cookie('', -3600);
     session_unset();
     session_destroy();
     json_response(['ok' => true]);
@@ -1342,20 +1369,25 @@ if ($route === 'organizations' && $method === 'POST') {
     if ($user['role'] !== 'vendor') json_response(['error' => 'Only Supreme Vendor Admin can create client organizations.'], 403);
 
     $instName  = trim((string)($input['institutionName'] ?? ''));
-    $subdomain = strtolower(trim((string)($input['subdomain'] ?? '')));
+    $subdomain = normalize_subdomain_host((string)($input['subdomain'] ?? ''));
     $brand     = in_array($input['brand'] ?? '', ['TaleemPro', 'EdSof', 'PhilSof'], true) ? $input['brand'] : 'TaleemPro';
     $plan      = in_array($input['saasPlan'] ?? '', ['Basic', 'Standard', 'Advance', 'Premium'], true) ? $input['saasPlan'] : 'Premium';
     $expiry    = trim((string)($input['licenseExpiry'] ?? '2027-03-31')) ?: '2027-03-31';
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $expiry)) {
+        $expiry = '2027-03-31';
+    }
     $licStatus = in_array($input['licenseStatus'] ?? '', ['Active', 'Expiring Soon', 'On Hold', 'Suspended'], true) ? $input['licenseStatus'] : 'Active';
     $branches  = (isset($input['branches']) && is_array($input['branches']) && count($input['branches']) > 0)
-        ? array_values(array_filter(array_map('trim', $input['branches'])))
+        ? array_values(array_filter(array_map(static fn($b) => trim((string)$b), $input['branches'])))
         : ['Main Campus'];
     if (count($branches) === 0) $branches = ['Main Campus'];
     $addr      = trim((string)($input['institutionAddress'] ?? ''));
-    $phone     = trim((string)($input['institutionPhone'] ?? ''));
-    $email     = trim((string)($input['institutionEmail'] ?? ("admin@{$subdomain}")));
+    $phone     = substr(trim((string)($input['institutionPhone'] ?? '')), 0, 40);
+    $rawEmail  = trim((string)($input['institutionEmail'] ?? ''));
+    $email     = substr($rawEmail !== '' ? $rawEmail : "admin@{$subdomain}", 0, 120);
     $nazimUser = trim((string)($input['nazimUsername'] ?? ''));
-    $nazimName = trim((string)($input['nazimDisplayName'] ?? "{$instName} (Nazim)"));
+    $rawNazimName = trim((string)($input['nazimDisplayName'] ?? ''));
+    $nazimName = $rawNazimName !== '' ? $rawNazimName : "{$instName} (Nazim)";
     $nazimPass = trim((string)($input['nazimPassword'] ?? ''));
     $leavePolicy = default_leave_policy(is_array($input['leavePolicy'] ?? null) ? $input['leavePolicy'] : []);
     $billingHold = ($licStatus === 'On Hold');
@@ -1373,18 +1405,27 @@ if ($route === 'organizations' && $method === 'POST') {
     if ($pdo) {
         $chkSub = $pdo->prepare('SELECT id FROM tenants WHERE LOWER(subdomain) = ? LIMIT 1');
         $chkSub->execute([$subdomain]);
-        if ($chkSub->fetch()) json_response(['error' => 'Subdomain already registered to another organization.'], 409);
+        if ($chkSub->fetch()) json_response(['error' => "Subdomain \"{$subdomain}\" is already registered to another organization."], 409);
 
         $chkUsr = $pdo->prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1');
         $chkUsr->execute([$nazimUser]);
-        if ($chkUsr->fetch()) json_response(['error' => 'Nazim username is already in use.'], 409);
+        if ($chkUsr->fetch()) json_response(['error' => "Nazim username \"{$nazimUser}\" is already in use."], 409);
 
-        $pdo->prepare('INSERT INTO tenants (id, subdomain, brand, institution_name, institution_address, institution_phone, institution_email, saas_plan, license_expiry, license_status, branches_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-            ->execute([$orgId, $subdomain, $brand, $instName, $addr, $phone, $email, $plan, $expiry, db_license_column_value($licStatus), $branchesJson]);
-        $pdo->prepare('INSERT INTO users (id, tenant_id, username, display_name, role, password_hash, branch, active) VALUES (?, ?, ?, ?, "super_admin", ?, ?, 1)')
-            ->execute([$usrId, $orgId, $nazimUser, $nazimName, $hash, $branches[0]]);
-        $pdo->prepare('INSERT INTO shifts (id, tenant_id, name, code, start_time, end_time, grace_minutes, break_minutes, half_day_hours, full_day_hours, branch) VALUES (?, ?, "Morning Shift", "MRN-01", "08:30", "15:30", 10, 30, 3.50, 7.00, ?)')
-            ->execute([$shId, $orgId, $branches[0]]);
+        try {
+            $pdo->beginTransaction();
+            $pdo->prepare('INSERT INTO tenants (id, subdomain, brand, institution_name, institution_address, institution_phone, institution_email, saas_plan, license_expiry, license_status, branches_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$orgId, $subdomain, $brand, $instName, $addr, $phone, $email, $plan, $expiry, db_license_column_value($licStatus), $branchesJson]);
+            $pdo->prepare('INSERT INTO users (id, tenant_id, username, display_name, role, password_hash, branch, active) VALUES (?, ?, ?, ?, "super_admin", ?, ?, 1)')
+                ->execute([$usrId, $orgId, $nazimUser, $nazimName, $hash, $branches[0]]);
+            $pdo->prepare('INSERT INTO shifts (id, tenant_id, name, code, start_time, end_time, grace_minutes, break_minutes, half_day_hours, full_day_hours, branch) VALUES (?, ?, "Morning Shift", "MRN-01", "08:30", "15:30", 10, 30, 3.50, 7.00, ?)')
+                ->execute([$shId, $orgId, $branches[0]]);
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            json_response(['error' => 'Could not save client organization in MySQL: ' . $e->getMessage()], 500);
+        }
     } else {
         $store = load_json_store();
         foreach ($store['tenants'] as $t) {
@@ -1433,7 +1474,10 @@ if (preg_match('#^organizations/([^/]+)/switch$#', $route, $m) && $method === 'P
     json_response(['ok' => true, 'tenant' => $target]);
 }
 
-if (preg_match('#^organizations/([^/]+)$#', $route, $m) && $method === 'PUT') {
+if (
+    (preg_match('#^organizations/([^/]+)$#', $route, $m) && $method === 'PUT') ||
+    (preg_match('#^organizations/([^/]+)/update$#', $route, $m) && $method === 'POST')
+) {
     require_authority($user);
     if ($user['role'] !== 'vendor') json_response(['error' => 'Only Supreme Vendor Admin can edit client organizations.'], 403);
     $targetId = $m[1];
@@ -1442,17 +1486,21 @@ if (preg_match('#^organizations/([^/]+)$#', $route, $m) && $method === 'PUT') {
     $curMeta = get_tenant_raw_meta($pdo, $targetId);
 
     $instName  = trim((string)($input['institutionName'] ?? $cur['institutionName'])) ?: $cur['institutionName'];
-    $subdomain = strtolower(trim((string)($input['subdomain'] ?? $cur['subdomain']))) ?: $cur['subdomain'];
+    $subdomain = normalize_subdomain_host((string)($input['subdomain'] ?? $cur['subdomain'])) ?: $cur['subdomain'];
     $brand     = in_array($input['brand'] ?? '', ['TaleemPro', 'EdSof', 'PhilSof'], true) ? $input['brand'] : $cur['brand'];
     $plan      = in_array($input['saasPlan'] ?? '', ['Basic', 'Standard', 'Advance', 'Premium'], true) ? $input['saasPlan'] : $cur['saasPlan'];
     $expiry    = trim((string)($input['licenseExpiry'] ?? $cur['licenseExpiry'])) ?: $cur['licenseExpiry'];
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $expiry)) {
+        $expiry = $cur['licenseExpiry'];
+    }
     $licStatus = in_array($input['licenseStatus'] ?? '', ['Active', 'Expiring Soon', 'On Hold', 'Suspended'], true) ? $input['licenseStatus'] : $cur['licenseStatus'];
     $addr      = array_key_exists('institutionAddress', $input) ? (string)$input['institutionAddress'] : $cur['institutionAddress'];
-    $phone     = array_key_exists('institutionPhone', $input) ? (string)$input['institutionPhone'] : $cur['institutionPhone'];
-    $email     = array_key_exists('institutionEmail', $input) ? (string)$input['institutionEmail'] : $cur['institutionEmail'];
+    $phone     = substr(array_key_exists('institutionPhone', $input) ? (string)$input['institutionPhone'] : $cur['institutionPhone'], 0, 40);
+    $email     = substr(array_key_exists('institutionEmail', $input) ? (string)$input['institutionEmail'] : $cur['institutionEmail'], 0, 120);
     $branches  = (isset($input['branches']) && is_array($input['branches']) && count($input['branches']) > 0)
-        ? array_values(array_filter(array_map('trim', $input['branches'])))
+        ? array_values(array_filter(array_map(static fn($b) => trim((string)$b), $input['branches'])))
         : $cur['branches'];
+    if (count($branches) === 0) $branches = $cur['branches'];
     $leavePolicy = is_array($input['leavePolicy'] ?? null)
         ? default_leave_policy(array_merge($curMeta['leavePolicy'], $input['leavePolicy']))
         : $curMeta['leavePolicy'];
@@ -1464,28 +1512,51 @@ if (preg_match('#^organizations/([^/]+)$#', $route, $m) && $method === 'PUT') {
     if ($pdo) {
         $chkSub = $pdo->prepare('SELECT id FROM tenants WHERE id <> ? AND LOWER(subdomain) = ? LIMIT 1');
         $chkSub->execute([$targetId, $subdomain]);
-        if ($chkSub->fetch()) json_response(['error' => 'Subdomain already belongs to another organization.'], 409);
+        if ($chkSub->fetch()) json_response(['error' => "Subdomain \"{$subdomain}\" already belongs to another organization."], 409);
 
-        $pdo->prepare('UPDATE tenants SET institution_name = ?, subdomain = ?, brand = ?, saas_plan = ?, license_expiry = ?, license_status = ?, institution_address = ?, institution_phone = ?, institution_email = ?, branches_json = ? WHERE id = ?')
-            ->execute([$instName, $subdomain, $brand, $plan, $expiry, db_license_column_value($licStatus), $addr, $phone, $email, $branchesJson, $targetId]);
+        try {
+            $pdo->beginTransaction();
+            $pdo->prepare('UPDATE tenants SET institution_name = ?, subdomain = ?, brand = ?, saas_plan = ?, license_expiry = ?, license_status = ?, institution_address = ?, institution_phone = ?, institution_email = ?, branches_json = ? WHERE id = ?')
+                ->execute([$instName, $subdomain, $brand, $plan, $expiry, db_license_column_value($licStatus), $addr, $phone, $email, $branchesJson, $targetId]);
 
-        $nazimStmt = $pdo->prepare('SELECT id FROM users WHERE tenant_id = ? AND role = "super_admin" LIMIT 1');
-        $nazimStmt->execute([$targetId]);
-        $nazimId = $nazimStmt->fetchColumn();
-        if ($nazimId) {
-            if (!empty($input['nazimUsername']) && trim((string)$input['nazimUsername']) !== '') {
+            $nazimStmt = $pdo->prepare('SELECT id FROM users WHERE tenant_id = ? AND role = "super_admin" LIMIT 1');
+            $nazimStmt->execute([$targetId]);
+            $nazimId = $nazimStmt->fetchColumn();
+            if ($nazimId) {
+                if (!empty($input['nazimUsername']) && trim((string)$input['nazimUsername']) !== '') {
+                    $nu = trim((string)$input['nazimUsername']);
+                    $dup = $pdo->prepare('SELECT id FROM users WHERE id <> ? AND LOWER(username) = LOWER(?) LIMIT 1');
+                    $dup->execute([$nazimId, $nu]);
+                    if ($dup->fetch()) {
+                        $pdo->rollBack();
+                        json_response(['error' => "Nazim username \"{$nu}\" already exists."], 409);
+                    }
+                    $pdo->prepare('UPDATE users SET username = ? WHERE id = ?')->execute([$nu, $nazimId]);
+                }
+                if (!empty($input['nazimDisplayName']) && trim((string)$input['nazimDisplayName']) !== '') {
+                    $pdo->prepare('UPDATE users SET display_name = ? WHERE id = ?')->execute([trim((string)$input['nazimDisplayName']), $nazimId]);
+                }
+                if (strlen($nextPassRaw) >= 6) {
+                    $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([password_hash($nextPassRaw, PASSWORD_BCRYPT), $nazimId]);
+                }
+            } elseif (!empty($input['nazimUsername']) && trim((string)$input['nazimUsername']) !== '' && strlen($nextPassRaw) >= 6) {
                 $nu = trim((string)$input['nazimUsername']);
-                $dup = $pdo->prepare('SELECT id FROM users WHERE id <> ? AND LOWER(username) = LOWER(?) LIMIT 1');
-                $dup->execute([$nazimId, $nu]);
-                if ($dup->fetch()) json_response(['error' => 'Nazim username already exists.'], 409);
-                $pdo->prepare('UPDATE users SET username = ? WHERE id = ?')->execute([$nu, $nazimId]);
+                $dup = $pdo->prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1');
+                $dup->execute([$nu]);
+                if ($dup->fetch()) {
+                    $pdo->rollBack();
+                    json_response(['error' => "Nazim username \"{$nu}\" already exists."], 409);
+                }
+                $nd = trim((string)($input['nazimDisplayName'] ?? '')) ?: "{$instName} (Nazim)";
+                $pdo->prepare('INSERT INTO users (id, tenant_id, username, display_name, role, password_hash, branch, active) VALUES (?, ?, ?, ?, "super_admin", ?, ?, 1)')
+                    ->execute(['usr-' . bin2hex(random_bytes(3)), $targetId, $nu, $nd, password_hash($nextPassRaw, PASSWORD_BCRYPT), $branches[0]]);
             }
-            if (!empty($input['nazimDisplayName']) && trim((string)$input['nazimDisplayName']) !== '') {
-                $pdo->prepare('UPDATE users SET display_name = ? WHERE id = ?')->execute([trim((string)$input['nazimDisplayName']), $nazimId]);
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
             }
-            if (strlen($nextPassRaw) >= 6) {
-                $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([password_hash($nextPassRaw, PASSWORD_BCRYPT), $nazimId]);
-            }
+            json_response(['error' => 'Could not update organization in MySQL: ' . $e->getMessage()], 500);
         }
     } else {
         $store = load_json_store();
@@ -1537,7 +1608,10 @@ if (preg_match('#^organizations/([^/]+)$#', $route, $m) && $method === 'PUT') {
     json_response(['organization' => $updatedOrg, 'tenant' => get_tenant_array($pdo, $targetId)]);
 }
 
-if (preg_match('#^organizations/([^/]+)$#', $route, $m) && $method === 'DELETE') {
+if (
+    (preg_match('#^organizations/([^/]+)$#', $route, $m) && $method === 'DELETE') ||
+    (preg_match('#^organizations/([^/]+)/delete$#', $route, $m) && $method === 'POST')
+) {
     require_authority($user);
     if ($user['role'] !== 'vendor') json_response(['error' => 'Only Supreme Vendor Admin can delete organizations.'], 403);
     $targetId = $m[1];
