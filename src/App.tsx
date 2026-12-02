@@ -70,10 +70,12 @@ export default function App() {
     brand: BrandKey;
     subdomain: string;
     institutionName: string;
+    isCentralDomain?: boolean;
   }>({
     brand: 'TaleemPro',
     subdomain: 'payroll.technoevident.tech',
-    institutionName: 'Techno Evident',
+    institutionName: 'Techno Evident StaffPay',
+    isCentralDomain: true,
   });
 
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -107,6 +109,26 @@ export default function App() {
     }
   }, []);
 
+  const refreshPublicBrand = useCallback(async () => {
+    try {
+      const host = typeof window !== 'undefined' ? window.location.host : '';
+      const brandRes = await apiRequest<{
+        brand: BrandKey;
+        subdomain: string;
+        institutionName: string;
+        isCentralDomain?: boolean;
+      }>(`/api/public/brand?host=${encodeURIComponent(host)}`);
+      setPublicBrand(brandRes);
+    } catch {
+      setPublicBrand({
+        brand: 'TaleemPro',
+        subdomain: 'payroll.technoevident.tech',
+        institutionName: 'Techno Evident StaffPay',
+        isCentralDomain: true,
+      });
+    }
+  }, []);
+
   const handleLogout = useCallback(async () => {
     const currentPortal = detectPortalFromPath(window.location.pathname);
     try {
@@ -118,8 +140,9 @@ export default function App() {
     setUser(null);
     setData(null);
     setSubscriptionHoldReason(null);
+    await refreshPublicBrand();
     navigateUrl(currentPortal === 'login' ? '/login' : '/user');
-  }, [navigateUrl]);
+  }, [navigateUrl, refreshPublicBrand]);
 
   const loadBootstrap = useCallback(async () => {
     try {
@@ -156,11 +179,13 @@ export default function App() {
     let active = true;
     (async () => {
       try {
+        const host = typeof window !== 'undefined' ? window.location.host : '';
         const brandRes = await apiRequest<{
           brand: BrandKey;
           subdomain: string;
           institutionName: string;
-        }>('/api/public/brand');
+          isCentralDomain?: boolean;
+        }>(`/api/public/brand?host=${encodeURIComponent(host)}`);
         if (active) setPublicBrand(brandRes);
       } catch {
         // fallback defaults
@@ -284,6 +309,7 @@ export default function App() {
           brand={publicBrand.brand}
           institutionName={publicBrand.institutionName}
           subdomain={publicBrand.subdomain}
+          isCentralDomain={publicBrand.isCentralDomain}
           lang={lang}
           onToggleLang={() => setLang((l) => (l === 'en' ? 'ur' : 'en'))}
           onLoginSuccess={handleLoginSuccess}
@@ -296,6 +322,7 @@ export default function App() {
         brand={publicBrand.brand}
         institutionName={publicBrand.institutionName}
         subdomain={publicBrand.subdomain}
+        isCentralDomain={publicBrand.isCentralDomain}
         lang={lang}
         onToggleLang={() => setLang((l) => (l === 'en' ? 'ur' : 'en'))}
         onLoginSuccess={handleLoginSuccess}

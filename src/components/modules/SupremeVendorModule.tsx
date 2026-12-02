@@ -537,14 +537,16 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
   };
 
   const copyClientHandover = async (org: OrganizationSummary) => {
-    const cleanSub = org.subdomain.replace(/^https?:\/\//i, '');
+    const centralDomain = 'payroll.technoevident.tech';
+    const cleanSub = org.subdomain.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const hasCustomDomain = Boolean(cleanSub && cleanSub.toLowerCase() !== centralDomain);
     const passText = org.nazimIssuedPassword
       ? org.nazimIssuedPassword
       : tx(lang, '(Reset via Supreme Edit to generate)', '(نیا پاس ورڈ ایڈٹ سے سیٹ کریں)');
     const text =
       lang === 'ur'
-        ? `${org.brand} StaffPay — کلائنٹ ہینڈ اوور تفصیلات\nادارہ: ${org.institutionName}\nایڈمن پورٹل: https://${cleanSub}/user\nعملہ پورٹل: https://${cleanSub}/login\nناظم یوزر آئی ڈی: ${org.nazimUsername || 'nazim'}\nناظم پاس ورڈ: ${passText}\nپلان: ${translatePlan(org.saasPlan, lang)} | میعاد: ${org.licenseExpiry}`
-        : `${org.brand} StaffPay — Client Handover Details\nInstitution: ${org.institutionName}\nAdmin Portal (/user): https://${cleanSub}/user\nStaff Portal (/login): https://${cleanSub}/login\nNazim Username: ${org.nazimUsername || 'nazim'}\nNazim Password: ${passText}\nPlan: ${org.saasPlan} | Valid Until: ${org.licenseExpiry}`;
+        ? `${org.brand} StaffPay — کلائنٹ ہینڈ اوور تفصیلات\nادارہ: ${org.institutionName}\nایڈمن پورٹل (ابھی فعال): https://${centralDomain}/user\nعملہ پورٹل (ابھی فعال): https://${centralDomain}/login\n${hasCustomDomain ? `اختیاری کسٹم ڈومین (DNS پوائنٹ کرنے کے بعد): https://${cleanSub}/user اور https://${cleanSub}/login\n` : ''}ناظم یوزر آئی ڈی: ${org.nazimUsername || 'nazim'}\nناظم پاس ورڈ: ${passText}\nپلان: ${translatePlan(org.saasPlan, lang)} | میعاد: ${org.licenseExpiry}`
+        : `${org.brand} StaffPay — Client Handover Details\nInstitution: ${org.institutionName}\nAdmin Portal (Active Now): https://${centralDomain}/user\nStaff Portal (Active Now): https://${centralDomain}/login\n${hasCustomDomain ? `Optional Custom Domain (Once DNS Pointed): https://${cleanSub}/user & https://${cleanSub}/login\n` : ''}Nazim Username: ${org.nazimUsername || 'nazim'}\nNazim Password: ${passText}\nPlan: ${org.saasPlan} | Valid Until: ${org.licenseExpiry}`;
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(org.id);
@@ -740,16 +742,25 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
                         {translateStatus(org.licenseStatus, lang)}
                       </span>
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-600 font-mono">
-                      <span className="font-semibold text-[#0077d9]">{cleanSub}</span>
-                      <span>·</span>
-                      <span>
-                        {tx(lang, 'Admin:', 'ایڈمن:')} https://{cleanSub}/user
-                      </span>
-                      <span>·</span>
-                      <span>
-                        {tx(lang, 'Staff:', 'عملہ:')} https://{cleanSub}/login
-                      </span>
+                    <div className="mt-1 space-y-0.5 text-[11px] font-mono">
+                      <div className="flex flex-wrap items-center gap-1.5 text-slate-600">
+                        <span className="font-semibold text-[#2e9e6b]">
+                          {tx(lang, 'Central (Active):', 'مرکزی لنک (فعال):')}
+                        </span>
+                        <span>https://payroll.technoevident.tech/user</span>
+                        <span>·</span>
+                        <span>/login</span>
+                      </div>
+                      {cleanSub.toLowerCase() !== 'payroll.technoevident.tech' && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-slate-500">
+                          <span className="font-semibold text-[#0077d9]">
+                            {tx(lang, 'Custom (DNS Optional):', 'کسٹم ڈومین (اختیاری):')}
+                          </span>
+                          <span>https://{cleanSub}/user</span>
+                          <span>·</span>
+                          <span>/login</span>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -1168,7 +1179,10 @@ export const SupremeVendorModule: React.FC<SupremeVendorModuleProps> = ({
                 />
                 {normalizeSubPreview(createForm.subdomain) && (
                   <div className="mt-1 text-[11px] font-mono text-[#0077d9]">
-                    https://{normalizeSubPreview(createForm.subdomain)}/user
+                    https://{normalizeSubPreview(createForm.subdomain)}/user{' '}
+                    <span className="font-sans text-slate-400">
+                      {tx(lang, '(or instant login via payroll.technoevident.tech)', '(یا فوری لاگ ان payroll.technoevident.tech سے)')}
+                    </span>
                   </div>
                 )}
               </div>

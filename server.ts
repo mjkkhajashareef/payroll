@@ -344,16 +344,52 @@ async function startServer() {
     return host;
   };
 
-  // Public minimal white-label brand info matched by subdomain/Host
+  const normalizeHostHeader = (raw: unknown): string => {
+    const first = String(raw || '').split(',')[0].trim().toLowerCase();
+    return first.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].replace(/^\.+|\.+$/g, '');
+  };
+
+  const isCentralPortalHost = (rawHost: string): boolean => {
+    const host = normalizeHostHeader(rawHost);
+    if (!host) return true;
+    const withoutWww = host.replace(/^www\./, '');
+    return (
+      withoutWww === 'payroll.technoevident.tech' ||
+      withoutWww === 'localhost' ||
+      withoutWww === '127.0.0.1' ||
+      withoutWww.endsWith('.run.app') ||
+      withoutWww.endsWith('.googleusercontent.com')
+    );
+  };
+
+  const findCustomTenantByHost = (db: ReturnType<typeof getDb>, rawHost: unknown) => {
+    const host = normalizeHostHeader(rawHost);
+    if (!host || isCentralPortalHost(host)) return undefined;
+    const withoutWww = host.replace(/^www\./, '');
+    return db.tenants.find((t) => {
+      const sub = normalizeHostHeader(t.subdomain).replace(/^www\./, '');
+      return sub !== '' && sub !== 'payroll.technoevident.tech' && sub === withoutWww;
+    });
+  };
+
+  // Public minimal white-label brand info matched by custom subdomain or neutral central portal
   app.get('/api/public/brand', (req, res) => {
     const db = getDb();
-    const rawHost = String(req.query.host || req.headers.host || '').split(':')[0].toLowerCase();
-    const matched =
-      db.tenants.find((t) => t.subdomain.toLowerCase() === rawHost) || db.tenants[0] || db.tenant;
-    res.json({
-      brand: matched.brand,
-      subdomain: matched.subdomain,
-      institutionName: matched.institutionName,
+    const rawHost = req.query.host || req.headers['x-forwarded-host'] || req.headers.host || '';
+    const customMatched = findCustomTenantByHost(db, rawHost);
+    if (customMatched) {
+      return res.json({
+        brand: customMatched.brand,
+        subdomain: customMatched.subdomain,
+        institutionName: customMatched.institutionName,
+        isCentralDomain: false,
+      });
+    }
+    return res.json({
+      brand: 'TaleemPro',
+      subdomain: 'payroll.technoevident.tech',
+      institutionName: 'Techno Evident StaffPay',
+      isCentralDomain: true,
     });
   });
 
@@ -380,11 +416,21 @@ async function startServer() {
     }
 
     const db = getDb();
-    const found = db.users.find(
-      (u) => u.username.toLowerCase() === cleanUser.toLowerCase() && u.active
+    const customTenant = findCustomTenantByHost(
+      db,
+      req.headers['x-forwarded-host'] || req.headers.host || ''
     );
+    const userCandidates = db.users
+      .filter((u) => u.username.toLowerCase() === cleanUser.toLowerCase() && u.active)
+      .sort((a, b) => {
+        if (!customTenant) return 0;
+        const aScore = (a.tenantId || 'tenant-1') === customTenant.id || a.role === 'vendor' ? 0 : 1;
+        const bScore = (b.tenantId || 'tenant-1') === customTenant.id || b.role === 'vendor' ? 0 : 1;
+        return aScore - bScore;
+      });
+    const found = userCandidates.find((u) => verifySecret(password, u.passwordHash));
 
-    if (!found || !verifySecret(password, found.passwordHash)) {
+    if (!found) {
       const failUser = recordFailedAttempt('user', cleanUser);
       const failIp = recordFailedAttempt('user', `ip:${ip}`);
       const isLocked = failUser.locked || failIp.locked;
@@ -494,29 +540,34 @@ async function startServer() {
     }
 
     const db = getDb();
-    const rawHost = String(req.headers.host || '').split(':')[0].toLowerCase();
-    const hostTenant = db.tenants.find((t) => t.subdomain.toLowerCase() === rawHost);
+    const hostTenant = findCustomTenantByHost(
+      db,
+      req.headers['x-forwarded-host'] || req.headers.host || ''
+    );
 
-    const emp = db.employees.find(
-      (e) =>
-        e.employeeId.toUpperCase() === cleanId &&
-        e.status === 'Active' &&
-        (!hostTenant || (e.tenantId || 'tenant-1') === hostTenant.id)
-    ) || db.employees.find((e) => e.employeeId.toUpperCase() === cleanId && e.status === 'Active');
+    const empCandidates = db.employees
+      .filter((e) => e.employeeId.toUpperCase() === cleanId && e.status === 'Active')
+      .sort((a, b) => {
+        if (!hostTenant) return 0;
+        const aScore = (a.tenantId || 'tenant-1') === hostTenant.id ? 0 : 1;
+        const bScore = (b.tenantId || 'tenant-1') === hostTenant.id ? 0 : 1;
+        return aScore - bScore;
+      });
 
     const credDigits = cleanCred.replace(/\D+/g, '');
-    const empPhoneDigits = (emp?.phone || '').replace(/\D+/g, '');
-    const phoneMatched = Boolean(
-      emp &&
-        (emp.phone === cleanCred ||
+    const emp = empCandidates.find((candidate) => {
+      const empPhoneDigits = (candidate.phone || '').replace(/\D+/g, '');
+      const phoneMatched = Boolean(
+        candidate.phone === cleanCred ||
           (credDigits.length >= 7 &&
             empPhoneDigits.length >= 7 &&
-            (empPhoneDigits === credDigits || empPhoneDigits.slice(-10) === credDigits.slice(-10))))
-    );
-    const effectivePin = emp?.portalPin || (empPhoneDigits ? empPhoneDigits.slice(-4) : '');
-    const validCred = Boolean(emp && (phoneMatched || (effectivePin && effectivePin === cleanCred)));
+            (empPhoneDigits === credDigits || empPhoneDigits.slice(-10) === credDigits.slice(-10)))
+      );
+      const effectivePin = candidate.portalPin || (empPhoneDigits ? empPhoneDigits.slice(-4) : '');
+      return Boolean(phoneMatched || (effectivePin && effectivePin === cleanCred));
+    });
 
-    if (!emp || !validCred) {
+    if (!emp) {
       const failId = recordFailedAttempt('login', cleanId);
       const failIp = recordFailedAttempt('login', `ip:${ip}`);
       const isLocked = failId.locked || failIp.locked;

@@ -523,13 +523,40 @@ export async function handleLocalFallbackApi<T>(
   const body = options.body ? JSON.parse(String(options.body)) : {};
   const state = loadState();
 
+  const isCentralDomainHost = (rawHost: string): boolean => {
+    const h = rawHost.split(':')[0].toLowerCase().replace(/^www\./, '');
+    return (
+      !h ||
+      h === 'payroll.technoevident.tech' ||
+      h === 'localhost' ||
+      h === '127.0.0.1' ||
+      h.endsWith('.run.app') ||
+      h.endsWith('.googleusercontent.com')
+    );
+  };
+
+  const findCustomDomainTenant = (rawHost: string) => {
+    const h = rawHost.split(':')[0].toLowerCase().replace(/^www\./, '');
+    if (!h || isCentralDomainHost(h)) return undefined;
+    return state.tenants.find((t) => t.subdomain.toLowerCase().replace(/^www\./, '') === h);
+  };
+
   if (path === '/api/public/brand') {
     const hostParam = query.get('host') || (typeof window !== 'undefined' ? window.location.host : '');
-    const t = getTenantByHost(state, hostParam);
+    const customTenant = findCustomDomainTenant(hostParam);
+    if (customTenant) {
+      return {
+        brand: customTenant.brand,
+        subdomain: customTenant.subdomain,
+        institutionName: customTenant.institutionName,
+        isCentralDomain: false,
+      } as T;
+    }
     return {
-      brand: t.brand,
-      subdomain: t.subdomain,
-      institutionName: t.institutionName,
+      brand: 'TaleemPro',
+      subdomain: 'payroll.technoevident.tech',
+      institutionName: 'Techno Evident StaffPay',
+      isCentralDomain: true,
     } as T;
   }
 
@@ -542,8 +569,17 @@ export async function handleLocalFallbackApi<T>(
     if (rec?.lockedUntil && rec.lockedUntil > Date.now()) {
       throw new Error('Account temporarily locked due to 5 failed attempts. Try again in 30 minutes.');
     }
-    const found = state.users.find((u) => u.username.toLowerCase() === username.toLowerCase() && u.active);
-    if (!found || found.passwordPlain !== password) {
+    const hostParam = typeof window !== 'undefined' ? window.location.host : '';
+    const customTenant = findCustomDomainTenant(hostParam);
+    const candidates = state.users.filter((u) => u.username.toLowerCase() === username.toLowerCase() && u.active);
+    const ordered = customTenant
+      ? [
+          ...candidates.filter((u) => (u.tenantId || 'tenant-1') === customTenant.id || u.role === 'vendor'),
+          ...candidates.filter((u) => (u.tenantId || 'tenant-1') !== customTenant.id && u.role !== 'vendor'),
+        ]
+      : candidates;
+    const found = ordered.find((u) => u.passwordPlain === password);
+    if (!found) {
       const next = (rec?.attempts || 0) + 1;
       locks[key] = { attempts: next, lockedUntil: next >= 5 ? Date.now() + 30 * 60000 : null };
       saveLockMap(locks);
@@ -566,26 +602,25 @@ export async function handleLocalFallbackApi<T>(
     const employeeId = String(body.employeeId || '').trim().toUpperCase();
     const credential = String(body.credential || '').trim();
     const hostParam = typeof window !== 'undefined' ? window.location.host : '';
-    const hostTenant = hostParam ? getTenantByHost(state, hostParam) : undefined;
-    const emp =
-      state.employees.find(
-        (e) =>
-          e.employeeId.toUpperCase() === employeeId &&
-          e.status === 'Active' &&
-          (!hostTenant || (e.tenantId || 'tenant-1') === hostTenant.id)
-      ) ||
-      state.employees.find((e) => e.employeeId.toUpperCase() === employeeId && e.status === 'Active');
-    const credDigits = credential.replace(/\D+/g, '');
-    const empDigits = (emp?.phone || '').replace(/\D+/g, '');
-    const phoneMatch = Boolean(
-      emp &&
-        (emp.phone === credential ||
+    const customTenant = findCustomDomainTenant(hostParam);
+    const matchesEmployeeCred = (e: Employee) => {
+      const credDigits = credential.replace(/\D+/g, '');
+      const empDigits = (e.phone || '').replace(/\D+/g, '');
+      const phoneMatch = Boolean(
+        e.phone === credential ||
           (credDigits.length >= 7 &&
             empDigits.length >= 7 &&
-            (empDigits === credDigits || empDigits.slice(-10) === credDigits.slice(-10))))
-    );
-    const effectivePin = emp?.portalPin || (empDigits ? empDigits.slice(-4) : '');
-    if (!emp || (!phoneMatch && (!effectivePin || effectivePin !== credential))) {
+            (empDigits === credDigits || empDigits.slice(-10) === credDigits.slice(-10)))
+      );
+      const effectivePin = e.portalPin || (empDigits ? empDigits.slice(-4) : '');
+      return Boolean(phoneMatch || (effectivePin && effectivePin === credential));
+    };
+    const pool = state.employees.filter((e) => e.employeeId.toUpperCase() === employeeId && e.status === 'Active');
+    const orderedPool = customTenant
+      ? pool.filter((e) => (e.tenantId || 'tenant-1') === customTenant.id)
+      : pool;
+    const emp = orderedPool.find(matchesEmployeeCred) || (customTenant ? pool.find(matchesEmployeeCred) : undefined);
+    if (!emp) {
       throw new Error('Invalid Employee ID or Mobile/PIN.');
     }
     const activeTenant = getTenantById(state, emp.tenantId || 'tenant-1');

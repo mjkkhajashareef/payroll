@@ -10,6 +10,7 @@ interface LoginProps {
   brand: BrandKey;
   institutionName: string;
   subdomain: string;
+  isCentralDomain?: boolean;
   lang: Language;
   onToggleLang: () => void;
   onLoginSuccess: (user: AuthUser, tenant: TenantConfig) => void;
@@ -19,10 +20,14 @@ export const AuthorityLoginScreen: React.FC<LoginProps> = ({
   brand,
   institutionName,
   subdomain,
+  isCentralDomain = false,
   lang,
   onToggleLang,
   onLoginSuccess,
 }) => {
+  const headerSubtitle = isCentralDomain
+    ? tx(lang, 'Techno Evident StaffPay', 'ٹیکنو ایویڈنٹ اسٹاف پے')
+    : institutionName;
   const t = TRANSLATIONS[lang];
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -95,7 +100,7 @@ export const AuthorityLoginScreen: React.FC<LoginProps> = ({
         <div className="w-full max-w-[430px] rounded-xl border border-[#dce5f0] bg-white p-7 shadow-sm space-y-5">
           <div className="space-y-1 text-center">
             <h1 className="text-lg font-bold text-[#072f5e]">{t.authoritiesPortalTitle}</h1>
-            <p className="text-xs text-slate-500">{institutionName}</p>
+            <p className="text-xs font-medium text-slate-500">{headerSubtitle}</p>
           </div>
 
           {error && (
@@ -256,8 +261,8 @@ export const AuthorityLoginScreen: React.FC<LoginProps> = ({
             </div>
             <div className="space-y-2 text-xs text-slate-600">
               <div className="flex justify-between gap-2">
-                <span className="text-slate-400">{tx(lang, 'Institution', 'ادارہ')}</span>
-                <span className="font-semibold text-[#072f5e] text-end">{institutionName}</span>
+                <span className="text-slate-400">{tx(lang, 'Portal Scope', 'پورٹل تفصیل')}</span>
+                <span className="font-semibold text-[#072f5e] text-end">{headerSubtitle}</span>
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-slate-400">{t.subdomain}</span>
@@ -286,10 +291,14 @@ export const StaffLoginScreen: React.FC<LoginProps> = ({
   brand,
   institutionName,
   subdomain,
+  isCentralDomain = false,
   lang,
   onToggleLang,
   onLoginSuccess,
 }) => {
+  const headerSubtitle = isCentralDomain
+    ? tx(lang, 'Techno Evident StaffPay', 'ٹیکنو ایویڈنٹ اسٹاف پے')
+    : institutionName;
   const t = TRANSLATIONS[lang];
   const [employeeId, setEmployeeId] = useState('');
   const [credential, setCredential] = useState('');
@@ -345,7 +354,7 @@ export const StaffLoginScreen: React.FC<LoginProps> = ({
         <div className="w-full max-w-[430px] rounded-xl border border-[#dce5f0] bg-white p-7 shadow-sm space-y-5">
           <div className="space-y-1 text-center">
             <h1 className="text-lg font-bold text-[#072f5e]">{t.staffPortalTitle}</h1>
-            <p className="text-xs text-slate-500">{institutionName}</p>
+            <p className="text-xs font-medium text-slate-500">{headerSubtitle}</p>
           </div>
 
           {error && (
@@ -483,8 +492,8 @@ export const StaffLoginScreen: React.FC<LoginProps> = ({
             </div>
             <div className="space-y-2 text-xs text-slate-600">
               <div className="flex justify-between gap-2">
-                <span className="text-slate-400">{tx(lang, 'Institution', 'ادارہ')}</span>
-                <span className="font-semibold text-[#072f5e] text-end">{institutionName}</span>
+                <span className="text-slate-400">{tx(lang, 'Portal Scope', 'پورٹل تفصیل')}</span>
+                <span className="font-semibold text-[#072f5e] text-end">{headerSubtitle}</span>
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-slate-400">{t.subdomain}</span>

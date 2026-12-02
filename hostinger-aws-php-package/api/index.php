@@ -999,32 +999,80 @@ function build_json_payroll_run(string $month, string $ay, array $employees, arr
 // PUBLIC ROUTES
 // =========================================================================
 
-// 1. Public Brand Endpoint (matched by host/subdomain)
-if ($route === 'public/brand' && $method === 'GET') {
-    $rawHost = strtolower(explode(':', (string)($_GET['host'] ?? $_SERVER['HTTP_HOST'] ?? ''))[0]);
-    $matched = null;
+function normalize_portal_host(string $raw): string {
+    $first = strtolower(trim(explode(',', $raw)[0]));
+    $first = (string)preg_replace('#^https?://#i', '', $first);
+    $first = explode('/', $first)[0];
+    $first = explode(':', $first)[0];
+    return trim($first, '.');
+}
+
+function is_central_portal_host(string $rawHost): bool {
+    $host = normalize_portal_host($rawHost);
+    if ($host === '') return true;
+    $withoutWww = (string)preg_replace('/^www\./', '', $host);
+    if (
+        $withoutWww === 'payroll.technoevident.tech' ||
+        $withoutWww === 'localhost' ||
+        $withoutWww === '127.0.0.1'
+    ) {
+        return true;
+    }
+    return str_ends_with($withoutWww, '.run.app') || str_ends_with($withoutWww, '.googleusercontent.com');
+}
+
+function find_custom_tenant_row_by_host(?PDO $pdo, string $rawHost): ?array {
+    $host = normalize_portal_host($rawHost);
+    if ($host === '' || is_central_portal_host($host)) return null;
+    $withoutWww = (string)preg_replace('/^www\./', '', $host);
     if ($pdo) {
-        if ($rawHost !== '') {
-            $st = $pdo->prepare('SELECT * FROM tenants WHERE LOWER(subdomain) = ? LIMIT 1');
-            $st->execute([$rawHost]);
-            $row = $st->fetch();
-            if ($row) $matched = map_tenant_row($row);
-        }
-        if (!$matched) $matched = get_tenant_array($pdo);
-    } else {
-        $store = load_json_store();
-        foreach ($store['tenants'] as $tRow) {
-            if ($rawHost !== '' && strtolower((string)($tRow['subdomain'] ?? '')) === $rawHost) {
-                $matched = map_tenant_row($tRow);
-                break;
+        $st = $pdo->query('SELECT * FROM tenants');
+        foreach ($st->fetchAll() as $row) {
+            $sub = (string)preg_replace('/^www\./', '', normalize_portal_host((string)($row['subdomain'] ?? '')));
+            if ($sub !== '' && $sub !== 'payroll.technoevident.tech' && $sub === $withoutWww) {
+                return $row;
             }
         }
-        if (!$matched) $matched = get_tenant_array(null);
+        return null;
+    }
+    $store = load_json_store();
+    foreach ($store['tenants'] ?? [] as $tRow) {
+        $sub = (string)preg_replace('/^www\./', '', normalize_portal_host((string)($tRow['subdomain'] ?? '')));
+        if ($sub !== '' && $sub !== 'payroll.technoevident.tech' && $sub === $withoutWww) {
+            return $tRow;
+        }
+    }
+    return null;
+}
+
+function employee_matches_portal_credential(array $emp, string $cred, string $credDigits): bool {
+    $rawPhone = (string)($emp['phone'] ?? '');
+    $phoneDigits = (string)preg_replace('/\D+/', '', $rawPhone);
+    $validPinHash = !empty($emp['portal_pin_hash']) && verify_password_compat($cred, (string)$emp['portal_pin_hash']);
+    $validPlainPin = !empty($emp['portalPin']) && hash_equals((string)$emp['portalPin'], $cred);
+    $validPhoneLast4 = $phoneDigits !== '' && strlen($phoneDigits) >= 4 && hash_equals(substr($phoneDigits, -4), $cred);
+    $validPhoneNorm = $phoneDigits !== '' && $credDigits !== '' && strlen($credDigits) >= 7 && ($phoneDigits === $credDigits || str_ends_with($phoneDigits, $credDigits));
+    return $rawPhone === $cred || $validPhoneNorm || $validPinHash || $validPlainPin || $validPhoneLast4;
+}
+
+// 1. Public Brand Endpoint (matched by custom subdomain or neutral central hub)
+if ($route === 'public/brand' && $method === 'GET') {
+    $rawHost = (string)($_GET['host'] ?? $_SERVER['HTTP_X_FORWARDED_HOST'] ?? $_SERVER['HTTP_HOST'] ?? '');
+    $customRow = find_custom_tenant_row_by_host($pdo, $rawHost);
+    if ($customRow) {
+        $matched = map_tenant_row($customRow);
+        json_response([
+            'brand' => $matched['brand'],
+            'subdomain' => $matched['subdomain'],
+            'institutionName' => $matched['institutionName'],
+            'isCentralDomain' => false,
+        ]);
     }
     json_response([
-        'brand' => $matched['brand'],
-        'subdomain' => $matched['subdomain'],
-        'institutionName' => $matched['institutionName'],
+        'brand' => 'TaleemPro',
+        'subdomain' => 'payroll.technoevident.tech',
+        'institutionName' => 'Techno Evident StaffPay',
+        'isCentralDomain' => true,
     ]);
 }
 
@@ -1047,24 +1095,43 @@ if ($route === 'auth/user-login' && $method === 'POST') {
         json_response(['error' => "Account temporarily locked due to 5 failed attempts. Try again in {$mins} minute(s)."], 429);
     }
 
-    $found = null;
+    $rawHost = (string)($_SERVER['HTTP_X_FORWARDED_HOST'] ?? $_SERVER['HTTP_HOST'] ?? '');
+    $customRow = find_custom_tenant_row_by_host($pdo, $rawHost);
+    $customTid = $customRow ? (string)($customRow['id'] ?? '') : null;
+
+    $candidates = [];
     if ($pdo) {
-        $uStmt = $pdo->prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND active = 1 LIMIT 1');
+        $uStmt = $pdo->prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND active = 1');
         $uStmt->execute([$username]);
-        $found = $uStmt->fetch();
+        $candidates = $uStmt->fetchAll() ?: [];
     } else {
         $store = load_json_store();
         foreach ($store['users'] as $u) {
-            if (strcasecmp($u['username'], $username) === 0 && !empty($u['active'])) {
-                $found = $u;
-                break;
+            if (strcasecmp((string)($u['username'] ?? ''), $username) === 0 && !empty($u['active'])) {
+                $candidates[] = $u;
             }
         }
     }
 
-    $verified = $found && verify_password_compat($password, (string)($found['password_hash'] ?? ''));
+    if ($customTid && count($candidates) > 1) {
+        usort($candidates, static function ($a, $b) use ($customTid) {
+            $aTid = (string)($a['tenant_id'] ?? $a['tenantId'] ?? 'tenant-1');
+            $bTid = (string)($b['tenant_id'] ?? $b['tenantId'] ?? 'tenant-1');
+            $aMatch = ($aTid === $customTid || ($a['role'] ?? '') === 'vendor') ? 0 : 1;
+            $bMatch = ($bTid === $customTid || ($b['role'] ?? '') === 'vendor') ? 0 : 1;
+            return $aMatch <=> $bMatch;
+        });
+    }
 
-    if (!$verified) {
+    $found = null;
+    foreach ($candidates as $cand) {
+        if (verify_password_compat($password, (string)($cand['password_hash'] ?? ''))) {
+            $found = $cand;
+            break;
+        }
+    }
+
+    if (!$found) {
         $failUser = record_login_failure($pdo, $lockKey);
         $failIp   = record_login_failure($pdo, $ipLockKey);
         $isLocked = $failUser['locked'] || $failIp['locked'];
@@ -1132,64 +1199,44 @@ if ($route === 'auth/staff-login' && $method === 'POST') {
         json_response(['error' => "Self-service login locked for {$mins} minute(s) after 5 failed attempts."], 429);
     }
 
-    $rawHost = strtolower(explode(':', (string)($_SERVER['HTTP_HOST'] ?? ''))[0]);
-    $emp = null;
+    $rawHost = (string)($_SERVER['HTTP_X_FORWARDED_HOST'] ?? $_SERVER['HTTP_HOST'] ?? '');
+    $customRow = find_custom_tenant_row_by_host($pdo, $rawHost);
+    $hostTid = $customRow ? (string)($customRow['id'] ?? '') : null;
+
+    $candidates = [];
     if ($pdo) {
-        $hostTid = null;
-        if ($rawHost !== '') {
-            $ht = $pdo->prepare('SELECT id FROM tenants WHERE LOWER(subdomain) = ? LIMIT 1');
-            $ht->execute([$rawHost]);
-            $hostTid = $ht->fetchColumn() ?: null;
-        }
-        if ($hostTid) {
-            $stmt = $pdo->prepare('SELECT * FROM employees WHERE tenant_id = ? AND UPPER(employee_id) = ? AND status = "Active" LIMIT 1');
-            $stmt->execute([$hostTid, $empId]);
-            $emp = $stmt->fetch();
-        }
-        if (!$emp) {
-            $stmt = $pdo->prepare('SELECT * FROM employees WHERE UPPER(employee_id) = ? AND status = "Active" LIMIT 1');
-            $stmt->execute([$empId]);
-            $emp = $stmt->fetch();
-        }
+        $stmt = $pdo->prepare('SELECT * FROM employees WHERE UPPER(employee_id) = ? AND status = "Active"');
+        $stmt->execute([$empId]);
+        $candidates = $stmt->fetchAll() ?: [];
     } else {
         $store = load_json_store();
-        $hostTid = null;
-        if ($rawHost !== '') {
-            foreach ($store['tenants'] as $tRow) {
-                if (strtolower((string)($tRow['subdomain'] ?? '')) === $rawHost) {
-                    $hostTid = (string)($tRow['id'] ?? '');
-                    break;
-                }
-            }
-        }
-        if ($hostTid) {
-            foreach ($store['employees'] as $e) {
-                if (($e['tenant_id'] ?? $e['tenantId'] ?? 'tenant-1') === $hostTid && strtoupper($e['employee_id'] ?? $e['employeeId'] ?? '') === $empId && ($e['status'] ?? 'Active') === 'Active') {
-                    $emp = $e;
-                    break;
-                }
-            }
-        }
-        if (!$emp) {
-            foreach ($store['employees'] as $e) {
-                if (strtoupper($e['employee_id'] ?? $e['employeeId'] ?? '') === $empId && ($e['status'] ?? 'Active') === 'Active') {
-                    $emp = $e;
-                    break;
-                }
+        foreach ($store['employees'] as $e) {
+            if (strtoupper((string)($e['employee_id'] ?? $e['employeeId'] ?? '')) === $empId && ($e['status'] ?? 'Active') === 'Active') {
+                $candidates[] = $e;
             }
         }
     }
 
-    $rawPhone = (string)($emp['phone'] ?? '');
-    $phoneDigits = (string)preg_replace('/\D+/', '', $rawPhone);
-    $credDigits  = (string)preg_replace('/\D+/', '', $cred);
-    $validPinHash = $emp && !empty($emp['portal_pin_hash']) && verify_password_compat($cred, (string)$emp['portal_pin_hash']);
-    $validPlainPin = $emp && !empty($emp['portalPin']) && hash_equals((string)$emp['portalPin'], $cred);
-    $validPhoneLast4 = $emp && $phoneDigits !== '' && strlen($phoneDigits) >= 4 && hash_equals(substr($phoneDigits, -4), $cred);
-    $validPhoneNorm = $emp && $phoneDigits !== '' && $credDigits !== '' && strlen($credDigits) >= 7 && ($phoneDigits === $credDigits || str_ends_with($phoneDigits, $credDigits));
-    $valid = $emp && ($rawPhone === $cred || $validPhoneNorm || $validPinHash || $validPlainPin || $validPhoneLast4);
+    if ($hostTid && count($candidates) > 1) {
+        usort($candidates, static function ($a, $b) use ($hostTid) {
+            $aTid = (string)($a['tenant_id'] ?? $a['tenantId'] ?? 'tenant-1');
+            $bTid = (string)($b['tenant_id'] ?? $b['tenantId'] ?? 'tenant-1');
+            $aMatch = $aTid === $hostTid ? 0 : 1;
+            $bMatch = $bTid === $hostTid ? 0 : 1;
+            return $aMatch <=> $bMatch;
+        });
+    }
 
-    if (!$valid) {
+    $credDigits = (string)preg_replace('/\D+/', '', $cred);
+    $emp = null;
+    foreach ($candidates as $cand) {
+        if (employee_matches_portal_credential($cand, $cred, $credDigits)) {
+            $emp = $cand;
+            break;
+        }
+    }
+
+    if (!$emp) {
         $failEmp = record_login_failure($pdo, $lockKey);
         $failIp  = record_login_failure($pdo, $ipLockKey);
         $isLocked = $failEmp['locked'] || $failIp['locked'];
